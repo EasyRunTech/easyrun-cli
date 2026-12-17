@@ -1,5 +1,8 @@
 .claude/
-/dist/
+# Hasil build lokal; file image distribusi tetap dilacak.
+/dist/*
+!/dist/Dockerfile
+!/dist/nginx.conf
 /easyrun
 # Diisi release.yml saat build image distribusi.
 dist/site/
