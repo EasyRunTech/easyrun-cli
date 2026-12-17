@@ -1,21 +1,28 @@
 #!/usr/bin/env bash
 # Pemasang easyrun — mendeteksi sistem, mengunduh program yang sesuai dari
-# rilis GitHub terbaru, memeriksa checksum-nya, lalu memasangnya.
+# server distribusi EasyRun (https://easyrun.io/cli), memeriksa checksum-nya,
+# lalu memasangnya. Repo GitHub-nya privat, jadi unduhan TIDAK lewat GitHub.
 #
 # Pemakaian:
-#   curl -fsSL https://raw.githubusercontent.com/EasyRunTech/easyrun-cli/main/install.sh | bash
+#   curl -fsSL https://easyrun.io/cli/install.sh | bash
+#
+# Tata letak server (kontrak dengan .github/workflows/release.yml dan dist/):
+#   <base>/latest/<aset>(.sha256)   salinan versi terbaru
+#   <base>/vX.Y.Z/<aset>(.sha256)   versi tertentu (tidak pernah berubah)
+#   <base>/latest/VERSION           tag versi terbaru (teks polos)
 #
 # Setelan opsional:
 #   EASYRUN_VERSION=v0.1.0        pasang versi tertentu (bawaan: terbaru)
 #   EASYRUN_INSTALL_DIR=~/bin     folder tujuan (bawaan: /usr/local/bin)
-#   EASYRUN_DOWNLOAD_BASE=<url>   unduh dari mirror/server uji, bukan GitHub
-#                                 (berisi <aset> dan <aset>.sha256)
+#   EASYRUN_DOWNLOAD_BASE=<url>   unduh dari mirror/server uji; folder ini
+#                                 langsung berisi <aset> dan <aset>.sha256
+#                                 (EASYRUN_VERSION diabaikan)
 #
 # `easyrun --self-update` menjalankan skrip ini dengan EASYRUN_INSTALL_DIR =
 # folder tempat program yang sedang berjalan berada.
 set -euo pipefail
 
-REPO="EasyRunTech/easyrun-cli"
+DEFAULT_BASE="https://easyrun.io/cli"
 BIN="easyrun"
 VERSION="${EASYRUN_VERSION:-latest}"
 INSTALL_DIR="${EASYRUN_INSTALL_DIR:-/usr/local/bin}"
@@ -45,8 +52,8 @@ case "$os" in
   MINGW*|MSYS*|CYGWIN*)
     cat >&2 <<EOF
 galat: skrip ini untuk macOS dan Linux.
-Di Windows, unduh $BIN-windows-x86_64.exe dari
-  https://github.com/$REPO/releases/latest
+Di Windows, unduh
+  $DEFAULT_BASE/latest/$BIN-windows-x86_64.exe
 ganti namanya menjadi $BIN.exe, lalu taruh di folder yang ada di PATH.
 EOF
     exit 1
@@ -63,9 +70,9 @@ info "sistem: $os $arch → aset $asset"
 if [ -n "$DOWNLOAD_BASE" ]; then
   url="${DOWNLOAD_BASE%/}/$asset"
 elif [ "$VERSION" = "latest" ]; then
-  url="https://github.com/$REPO/releases/latest/download/$asset"
+  url="$DEFAULT_BASE/latest/$asset"
 else
-  url="https://github.com/$REPO/releases/download/$VERSION/$asset"
+  url="$DEFAULT_BASE/$VERSION/$asset"
 fi
 
 tmp="$(mktemp -d)"

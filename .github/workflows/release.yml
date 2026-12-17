@@ -1,10 +1,20 @@
 name: release
 
-# Mendorong tag `v*` membangun program untuk tiap sistem lalu menerbitkannya,
-# masing-masing dengan `.sha256` di sebelahnya, sebagai rilis GitHub.
-# install.sh dan `easyrun --self-update` mengunduh dari
-# `releases/latest/download/<aset>`, jadi nama aset di bawah adalah KONTRAK —
-# ganti di install.sh juga.
+# Mendorong tag `v*` membangun program untuk tiap sistem, masing-masing dengan
+# `.sha256` di sebelahnya, lalu:
+#   1. menerbitkannya sebagai rilis GitHub (seperti sebelumnya), dan
+#   2. membangun image server distribusi (dist/) berisi install.sh + semua aset,
+#      lalu push ke Harbor:
+#      registry.easyrun.io/easyrun-cli/easyrun-cli-dist:sha-<commit tag>
+#      Deploy-nya manual lewat deploy-primary.yml.
+#
+# Repo ini privat, jadi install.sh dan `easyrun --self-update` mengunduh dari
+# https://easyrun.io/cli/{latest,vX.Y.Z}/<aset> (image di atas), bukan dari
+# rilis GitHub. Nama aset di bawah adalah KONTRAK — ganti di install.sh juga.
+#
+# Secret yang dibutuhkan (lihat README, bagian Rilis):
+#   MODULE_READ_TOKEN  token baca repo modul privat EasyRunTech/* (go mod download)
+#   HARBOR_USERNAME / HARBOR_PASSWORD  robot push Harbor project easyrun-cli
 on:
   push:
     tags:
@@ -12,6 +22,17 @@ on:
 
 permissions:
   contents: write
+
+env:
+  # Modul github.com/EasyRunTech/* (mis. easyrun-tunnel-agent) privat: jangan
+  # lewat proxy/sumdb publik, ambil langsung dari GitHub dengan token.
+  GOPRIVATE: github.com/EasyRunTech/*
+  # Rilis lama yang ikut disajikan di /cli/<versi>/ (dibuat sebelum ada
+  # server distribusi). Dipisah spasi.
+  LEGACY_VERSIONS: v0.3.0
+  HARBOR_REGISTRY: ${{ vars.HARBOR_REGISTRY || 'registry.easyrun.io' }}
+  HARBOR_PROJECT: ${{ vars.HARBOR_PROJECT || 'easyrun-cli' }}
+  IMAGE_NAME: easyrun-cli-dist
 
 jobs:
   build:
@@ -30,6 +51,15 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
+
+      # Token hanya di config git global runner sementara (bukan di repo),
+      # dan tidak pernah dicetak.
+      - name: Akses modul privat
+        env:
+          MODULE_READ_TOKEN: ${{ secrets.MODULE_READ_TOKEN }}
+        run: |
+          : "${MODULE_READ_TOKEN:?secret MODULE_READ_TOKEN belum di-set (token baca modul github.com/EasyRunTech/*)}"
+          git config --global url."https://x-access-token:${MODULE_READ_TOKEN}@github.com/EasyRunTech/".insteadOf "https://github.com/EasyRunTech/"
 
       - name: Uji
         run: go test ./...
@@ -68,3 +98,82 @@ jobs:
         with:
           files: dist/*
           generate_release_notes: true
+
+  dist-image:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: assets
+          merge-multiple: true
+
+      # Tata letak kontrak dengan install.sh dan dist/nginx.conf:
+      #   site/install.sh
+      #   site/<tag>/<aset>(.sha256)    versi ini
+      #   site/latest/<aset>(.sha256)   salinan versi ini
+      #   site/latest/VERSION           tag versi ini
+      #   site/<lama>/<aset>(.sha256)   LEGACY_VERSIONS, dari rilis GitHub repo ini
+      - name: Susun isi server distribusi
+        env:
+          # GITHUB_TOKEN bisa membaca rilis repo sendiri walau repo privat.
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF_NAME}"
+          if ! [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::tag harus vX.Y.Z untuk server distribusi: '$tag'"
+            exit 1
+          fi
+          site=dist/site
+          mkdir -p "$site/$tag" "$site/latest"
+          cp install.sh "$site/install.sh"
+          cp assets/* "$site/$tag/"
+          cp assets/* "$site/latest/"
+          printf '%s\n' "$tag" > "$site/latest/VERSION"
+          (cd "$site/$tag" && sha256sum -c ./*.sha256)
+          for v in $LEGACY_VERSIONS; do
+            [ "$v" = "$tag" ] && continue
+            mkdir -p "$site/$v"
+            gh release download "$v" --repo "$GITHUB_REPOSITORY" --dir "$site/$v"
+            (cd "$site/$v" && sha256sum -c ./*.sha256)
+          done
+          find "$site" -type f | sort
+
+      - name: Login Harbor
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.HARBOR_REGISTRY }}
+          username: ${{ secrets.HARBOR_USERNAME }}
+          password: ${{ secrets.HARBOR_PASSWORD }}
+
+      # Tag sha-<commit tag rilis>: itulah yang dipakai deploy-primary.yml.
+      - name: Build & push image
+        uses: docker/build-push-action@v6
+        with:
+          context: ./dist
+          push: true
+          tags: |
+            ${{ env.HARBOR_REGISTRY }}/${{ env.HARBOR_PROJECT }}/${{ env.IMAGE_NAME }}:sha-${{ github.sha }}
+            ${{ env.HARBOR_REGISTRY }}/${{ env.HARBOR_PROJECT }}/${{ env.IMAGE_NAME }}:${{ github.ref_name }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.version=${{ github.ref_name }}
+
+      - name: Ringkasan
+        if: always()
+        run: |
+          {
+            echo "### dist-image"
+            echo ""
+            echo "| | |"
+            echo "|---|---|"
+            echo "| Versi | \`${GITHUB_REF_NAME}\` |"
+            echo "| Image | \`${HARBOR_REGISTRY}/${HARBOR_PROJECT}/${IMAGE_NAME}:sha-${GITHUB_SHA}\` |"
+            echo "| Deploy | jalankan workflow deploy-primary dengan sha \`${GITHUB_SHA}\` |"
+          } >> "$GITHUB_STEP_SUMMARY"

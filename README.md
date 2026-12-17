@@ -7,7 +7,7 @@ Program baris perintah EasyRun.
 macOS dan Linux (x86_64, arm64):
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/EasyRunTech/easyrun-cli/main/install.sh | bash
+curl -fsSL https://easyrun.io/cli/install.sh | bash
 ```
 
 Setelan opsional:
@@ -16,15 +16,15 @@ Setelan opsional:
 |---|---|---|
 | `EASYRUN_VERSION` | pasang versi tertentu, mis. `v0.1.0` | terbaru |
 | `EASYRUN_INSTALL_DIR` | folder tujuan | `/usr/local/bin` (memakai `sudo` bila tidak bisa ditulis) |
-| `EASYRUN_DOWNLOAD_BASE` | unduh dari mirror/server uji, bukan GitHub | — |
+| `EASYRUN_DOWNLOAD_BASE` | unduh dari mirror/server uji; folder itu langsung berisi `<aset>` dan `<aset>.sha256` (`EASYRUN_VERSION` diabaikan) | `https://easyrun.io/cli/latest` atau `https://easyrun.io/cli/<versi>` |
 
 Contoh tanpa `sudo`:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/EasyRunTech/easyrun-cli/main/install.sh | EASYRUN_INSTALL_DIR="$HOME/.local/bin" bash
+curl -fsSL https://easyrun.io/cli/install.sh | EASYRUN_INSTALL_DIR="$HOME/.local/bin" bash
 ```
 
-Windows: unduh `easyrun-windows-x86_64.exe` dari [rilis terbaru](https://github.com/EasyRunTech/easyrun-cli/releases/latest), ganti namanya menjadi `easyrun.exe`, lalu taruh di folder yang ada di PATH.
+Windows: unduh [`easyrun-windows-x86_64.exe`](https://easyrun.io/cli/latest/easyrun-windows-x86_64.exe) (cek dengan `.sha256` di sebelahnya), ganti namanya menjadi `easyrun.exe`, lalu taruh di folder yang ada di PATH.
 
 Pemasang selalu memeriksa checksum SHA-256 dan membatalkan bila tidak cocok atau tidak ada.
 
@@ -241,9 +241,17 @@ Catatan keamanan:
 
 ## Pengembangan
 
+Modul `github.com/EasyRunTech/easyrun-tunnel-agent` privat. Sekali saja di mesin pengembang:
+
+```bash
+go env -w GOPRIVATE='github.com/EasyRunTech/*'
+# lalu pastikan git bisa membaca repo EasyRunTech (ssh key, gh auth, atau token)
+```
+
 ```bash
 go test ./...
-bash scripts/test-install.sh    # uji pemasang terhadap server lokal, tanpa GitHub
+bash scripts/test-install.sh    # uji pemasang terhadap server lokal, tanpa jaringan luar
+bash scripts/test-dist.sh       # uji image server distribusi (butuh docker)
 ```
 
 Semua uji memakai panel palsu (`httptest`), tidak pernah server EasyRun. Uji `expose` juga memakai gerbang tunnel palsu (WebSocket + yamux, kontrak kabel modul `easyrun-tunnel-agent`) yang membuka stream dan melakukan GET HTTP sampai aplikasi lokal. Uji `TestE2ESSHLewatTunnelKeSshd` menjalankan `ssh` dan `sshd -i` sungguhan bila keduanya terpasang (dilewati bila tidak): di Linux sampai perintah jalan dan 4 MiB bolak-balik; di macOS sampai autentikasi sertifikat (sshd non-root ditolak audit BSM setelah login).
@@ -254,4 +262,30 @@ Semua uji memakai panel palsu (`httptest`), tidak pernah server EasyRun. Uji `ex
 EASYBOX_P1_DIR=/path/ke/easybox-poc go test ./internal/claudehand -run TestSilangJembatanP1 -v
 ```
 
-Rilis: dorong tag `vX.Y.Z`; workflow `release` membangun program untuk tiap sistem beserta `.sha256` lalu menerbitkannya. Nama aset adalah kontrak dengan `install.sh`.
+## Rilis dan distribusi
+
+Repo ini privat, jadi program dibagikan lewat server distribusi sendiri di `https://easyrun.io/cli` (Deployment `cli-dist` di namespace `easyrun-system`, path `/cli` di ingress `web`), bukan lewat GitHub.
+
+1. Dorong tag `vX.Y.Z`. Workflow `release` membangun program untuk tiap sistem (`go build -trimpath -ldflags "-s -w -X …/internal/version.Version=<tag>"`) beserta `.sha256`, lalu:
+   - menerbitkannya sebagai rilis GitHub (seperti sebelumnya);
+   - membangun image `dist/` dan push ke Harbor: `registry.easyrun.io/easyrun-cli/easyrun-cli-dist:sha-<commit tag>`.
+2. Jalankan workflow `deploy-primary` (manual) dengan `sha` = commit tag tersebut (40 hex). Gagal rollout → otomatis undo.
+
+Tata letak yang disajikan (kontrak dengan `install.sh` dan `dist/nginx.conf`; nama aset tidak berubah):
+
+| Path | Isi | Cache |
+|---|---|---|
+| `/cli/install.sh` | pemasang | 5 menit |
+| `/cli/latest/<aset>`, `<aset>.sha256` | salinan versi terbaru | 5 menit |
+| `/cli/latest/VERSION` | tag versi terbaru | 5 menit |
+| `/cli/vX.Y.Z/<aset>`, `<aset>.sha256` | versi tertentu, termasuk rilis lama `v0.3.0` (env `LEGACY_VERSIONS` di `release.yml`, diunduh dari rilis GitHub repo ini) | 1 tahun, immutable |
+
+Secret repo yang dibutuhkan (tidak dibuat otomatis):
+
+| Secret | Dipakai di | Isi |
+|---|---|---|
+| `MODULE_READ_TOKEN` | `ci`, `release` | token GitHub hanya-baca (fine-grained, Contents: read) untuk repo modul privat `EasyRunTech/*`, dipakai lewat `git config url.…insteadOf` dengan `GOPRIVATE=github.com/EasyRunTech/*` |
+| `HARBOR_USERNAME` / `HARBOR_PASSWORD` | `release` | robot Harbor dengan hak push ke project `easyrun-cli` |
+| `HARBOR_PULL_USERNAME` / `HARBOR_PULL_PASSWORD` | `deploy-primary` | robot Harbor hanya-pull, untuk menunggu image dan mengambil digest |
+
+Repo var opsional `HARBOR_REGISTRY` (bawaan `registry.easyrun.io`) dan `HARBOR_PROJECT` (bawaan `easyrun-cli`). Manifest k8s (Deployment/Service `cli-dist`, path `/cli` di ingress `web`, imagePullSecret) dan izin runner deploy untuk `cli-dist` ada di easyrun-ops.

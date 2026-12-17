@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # ok/bad selalu keluar 0, jadi pola `uji && ok || bad` aman di sini.
 # shellcheck disable=SC2015
-# Uji install.sh tanpa GitHub: bangun program untuk sistem ini, sajikan lewat
+# Uji install.sh tanpa jaringan luar: bangun program untuk sistem ini, sajikan lewat
 # server HTTP lokal sementara, lalu jalankan pemasang seperti `curl … | bash`.
 # Juga memastikan checksum yang salah atau hilang MEMBATALKAN pemasangan.
 set -euo pipefail
@@ -30,7 +30,7 @@ want_version="v0.0.0-uji"
 
 sum() { if command -v sha256sum >/dev/null 2>&1; then sha256sum "$@"; else shasum -a 256 "$@"; fi; }
 
-mkdir -p "$work/good" "$work/badsum" "$work/nosum"
+mkdir -p "$work/good" "$work/badsum" "$work/nosum" "$work/dist/latest" "$work/dist/$want_version"
 (cd "$root" && CGO_ENABLED=0 go build -trimpath \
   -ldflags "-s -w -X github.com/EasyRunTech/easyrun-cli/internal/version.Version=$want_version" \
   -o "$work/good/$asset" ./cmd/easyrun)
@@ -38,6 +38,9 @@ mkdir -p "$work/good" "$work/badsum" "$work/nosum"
 cp "$work/good/$asset" "$work/badsum/$asset"
 echo "0000000000000000000000000000000000000000000000000000000000000000  $asset" > "$work/badsum/$asset.sha256"
 cp "$work/good/$asset" "$work/nosum/$asset"
+# Tata letak server distribusi (dist/): <base>/latest/<aset> dan <base>/<versi>/<aset>.
+cp "$work/good/$asset" "$work/good/$asset.sha256" "$work/dist/latest/"
+cp "$work/good/$asset" "$work/good/$asset.sha256" "$work/dist/$want_version/"
 
 # Port acak bebas, dipilih oleh OS.
 port="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')"
@@ -65,6 +68,20 @@ if install_from good "$dest" >/dev/null 2>&1 && [ "$("$dest/easyrun" --version)"
 else
   bad "pasang ulang gagal"
 fi
+
+# Jalankan pemasang dengan DEFAULT_BASE diarahkan ke server lokal (tanpa
+# EASYRUN_DOWNLOAD_BASE), untuk menguji jalur bawaan latest/ dan versi pin.
+install_default() { # $1 = folder tujuan, $2 = EASYRUN_VERSION (boleh kosong)
+  sed "s|^DEFAULT_BASE=.*|DEFAULT_BASE=\"http://127.0.0.1:$port/dist\"|" "$root/install.sh" \
+    | EASYRUN_VERSION="$2" EASYRUN_INSTALL_DIR="$1" bash
+}
+
+echo "== bawaan: https://easyrun.io/cli"
+grep -q '^DEFAULT_BASE="https://easyrun.io/cli"$' "$root/install.sh" && ok "DEFAULT_BASE = https://easyrun.io/cli" || bad "DEFAULT_BASE bukan https://easyrun.io/cli"
+dest3="$work/bin3"
+if out="$(install_default "$dest3" "" 2>&1)" && grep -q "/dist/latest/$asset" <<<"$out"; then ok "terbaru diunduh dari <base>/latest/"; else bad "jalur latest gagal: $out"; fi
+dest4="$work/bin4"
+if out="$(install_default "$dest4" "$want_version" 2>&1)" && grep -q "/dist/$want_version/$asset" <<<"$out"; then ok "versi pin diunduh dari <base>/<versi>/"; else bad "jalur versi pin gagal: $out"; fi
 
 echo "== checksum salah membatalkan"
 dest2="$work/bin2"

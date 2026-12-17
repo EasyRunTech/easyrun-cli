@@ -1,0 +1,222 @@
+# Deploy server distribusi CLI (Deployment cli-dist, namespace easyrun-system)
+# ke server utama. Melayani https://easyrun.io/cli lewat path /cli di ingress
+# "web" (manifest k8s ada di easyrun-ops).
+#
+# Sengaja MANUAL (workflow_dispatch) — deploy production harus disengaja.
+# Image dibangun & di-push oleh release.yml saat tag vX.Y.Z didorong
+# (<HARBOR_REGISTRY>/<HARBOR_PROJECT>/easyrun-cli-dist:sha-<commit tag>).
+# Isi input sha dengan commit tag rilis tersebut. Workflow ini hanya mengganti
+# image Deployment ke digest image tersebut, menunggu rollout, dan undo bila
+# gagal.
+#
+# Runner: self-hosted [easyrun-primary] — pod di cluster server utama dengan
+# ServiceAccount yang hanya boleh get/list/watch/patch Deployment (+ baca
+# ReplicaSet/Pod) di easyrun-system. kubectl memakai konfigurasi in-cluster
+# (token SA), tidak ada kubeconfig di secrets.
+#
+# Nama file ini HARUS tepat `.github/workflows/deploy-primary.yml` dan ada di
+# refs/heads/main: runner mem-gate job berdasarkan itu (k8s/cicd/runner.yaml).
+#
+# Secret: HARBOR_PULL_USERNAME / HARBOR_PULL_PASSWORD (robot pull Harbor).
+name: deploy-primary
+
+on:
+  workflow_dispatch:
+    inputs:
+      sha:
+        description: "Commit tag rilis (sha penuh 40 karakter) yang image-nya dideploy; kosong = commit ref terpilih"
+        required: false
+        default: ""
+      target:
+        description: "Deployment yang di-deploy"
+        type: choice
+        options: [cli-dist]
+        default: cli-dist
+
+permissions:
+  contents: read
+
+env:
+  NAMESPACE: easyrun-system
+  # DEPLOYMENT / CONTAINER / IMAGE_NAME (nama image di
+  # <HARBOR_REGISTRY>/<HARBOR_PROJECT>/) diturunkan dari input target di step
+  # "Tentukan image".
+  # kubectl = minor cluster (v1.37). sha256 dipin di sini (bukan diambil dari
+  # origin yang sama dengan binernya); sama dengan nilai yang dipakai
+  # easyrun-panel/deploy-primary.yml.
+  KUBECTL_VERSION: v1.37.1
+  KUBECTL_SHA256_AMD64: 65691ff77eb6fa44c908b77a1082c9f092c3b9733b5cefabec0d1104890e21a8
+  KUBECTL_SHA256_ARM64: ff749f4b78d9c4f1ec87307df9b50119ed819e2094aa9810cb9acffc3286c8c7
+
+concurrency:
+  group: deploy-primary-${{ inputs.target || 'cli-dist' }}
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: [self-hosted, easyrun-primary]
+    timeout-minutes: 30
+    steps:
+      - name: Tentukan image
+        env:
+          INPUT_SHA: ${{ inputs.sha }}
+          INPUT_TARGET: ${{ inputs.target }}
+          HARBOR_REGISTRY: ${{ vars.HARBOR_REGISTRY || 'registry.easyrun.io' }}
+          HARBOR_PROJECT: ${{ vars.HARBOR_PROJECT || 'easyrun-cli' }}
+        run: |
+          set -euo pipefail
+          # Nama Deployment harus sama dengan kunci di VAP easyrun-deployer-image-only
+          # (easyrun-ops/k8s/cicd/admission-policy.yaml), yang memetakan Deployment → image.
+          case "${INPUT_TARGET:-cli-dist}" in
+            cli-dist) dep=cli-dist; ctr=cli-dist; img=easyrun-cli-dist ;;
+            *) echo "::error::target tak dikenal: '${INPUT_TARGET}'"; exit 1 ;;
+          esac
+          sha="${INPUT_SHA:-$GITHUB_SHA}"
+          if ! [[ "$sha" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::input sha harus sha commit penuh (40 hex huruf kecil): '$sha'"
+            exit 1
+          fi
+          : "${HARBOR_REGISTRY:?repo var HARBOR_REGISTRY belum di-set}"
+          : "${HARBOR_PROJECT:?repo var HARBOR_PROJECT belum di-set}"
+          {
+            echo "DEPLOYMENT=$dep"
+            echo "CONTAINER=$ctr"
+            echo "IMAGE_NAME=$img"
+            echo "TAG=sha-$sha"
+            echo "IMAGE_REPO=${HARBOR_REGISTRY}/${HARBOR_PROJECT}/${img}"
+          } >> "$GITHUB_ENV"
+
+      - name: Tunggu image ada di Harbor & ambil digest (maks 15 menit)
+        env:
+          HARBOR_REGISTRY: ${{ vars.HARBOR_REGISTRY || 'registry.easyrun.io' }}
+          HARBOR_PROJECT: ${{ vars.HARBOR_PROJECT || 'easyrun-cli' }}
+          HARBOR_PULL_USERNAME: ${{ secrets.HARBOR_PULL_USERNAME }}
+          HARBOR_PULL_PASSWORD: ${{ secrets.HARBOR_PULL_PASSWORD }}
+        run: |
+          set -euo pipefail
+          : "${HARBOR_PULL_USERNAME:?secret HARBOR_PULL_USERNAME belum di-set}"
+          : "${HARBOR_PULL_PASSWORD:?secret HARBOR_PULL_PASSWORD belum di-set}"
+          accept="application/vnd.oci.image.index.v1+json,application/vnd.docker.distribution.manifest.list.v2+json,application/vnd.oci.image.manifest.v1+json,application/vnd.docker.distribution.manifest.v2+json"
+          url="https://${HARBOR_REGISTRY}/v2/${HARBOR_PROJECT}/${IMAGE_NAME}/manifests/${TAG}"
+          hdr="$RUNNER_TEMP/manifest-headers"
+          err="$RUNNER_TEMP/curl-error"
+          # Escape \ dan " supaya kredensial aman di dalam config curl.
+          esc() { local s=${1//\\/\\\\}; printf '%s' "${s//\"/\\\"}"; }
+          cred="user = \"$(esc "$HARBOR_PULL_USERNAME"):$(esc "$HARBOR_PULL_PASSWORD")\""
+          deadline=$(( $(date +%s) + 900 ))
+          while :; do
+            # Basic auth robot pull (read-only) lewat config stdin, bukan argv; tak pernah dicetak.
+            code=$(printf '%s\n' "$cred" \
+              | curl -sS --connect-timeout 10 --max-time 30 -K - -I -o /dev/null -D "$hdr" \
+                  -w '%{http_code}' -H "Accept: ${accept}" "$url" 2>"$err" || true)
+            case "$code" in
+              200)
+                digest=$(tr -d '\r' < "$hdr" | awk -F': ' 'tolower($1)=="docker-content-digest"{print $2}')
+                if [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+                  break
+                fi
+                echo "::error::Harbor menjawab 200 tanpa Docker-Content-Digest yang valid untuk ${IMAGE_REPO}:${TAG}"
+                exit 1
+                ;;
+              401|403)
+                echo "::error::Harbor menolak robot pull (HTTP ${code}) — cek secret HARBOR_PULL_USERNAME/HARBOR_PULL_PASSWORD"
+                exit 1
+                ;;
+            esac
+            if [ "$code" = 000 ]; then
+              echo "::warning::Harbor tak terjangkau: $(head -c 300 "$err")"
+            fi
+            if (( $(date +%s) >= deadline )); then
+              echo "::error::image ${IMAGE_REPO}:${TAG} belum ada di Harbor setelah 15 menit (job dist-image di release.yml untuk tag itu sudah selesai?)"
+              exit 1
+            fi
+            echo "image ${IMAGE_REPO}:${TAG} belum tersedia (HTTP ${code:-000}), tunggu 20 detik..."
+            sleep 20
+          done
+          echo "digest: $digest"
+          # Format sama dengan deploy-k8s.sh (easyrun-setup) supaya kedua jalur sebanding.
+          echo "NEW_IMAGE=${IMAGE_REPO}:${TAG}@${digest}" >> "$GITHUB_ENV"
+
+      - name: Pasang kubectl ${{ env.KUBECTL_VERSION }} (sha256 diverifikasi)
+        run: |
+          set -euo pipefail
+          case "$(uname -m)" in
+            x86_64|amd64) arch=amd64; want="$KUBECTL_SHA256_AMD64" ;;
+            aarch64|arm64) arch=arm64; want="$KUBECTL_SHA256_ARM64" ;;
+            *) echo "::error::arsitektur tak didukung: $(uname -m)"; exit 1 ;;
+          esac
+          dir="$RUNNER_TEMP/kubectl-bin"
+          mkdir -p "$dir"
+          base="https://dl.k8s.io/release/${KUBECTL_VERSION}/bin/linux/${arch}/kubectl"
+          curl -fsSL --connect-timeout 10 --max-time 600 --retry 3 --retry-delay 5 -o "$dir/kubectl" "$base"
+          echo "$want  $dir/kubectl" | sha256sum -c -
+          chmod +x "$dir/kubectl"
+          echo "$dir" >> "$GITHUB_PATH"
+
+      - name: Cek Deployment & catat image/revisi sebelumnya
+        run: |
+          set -euo pipefail
+          if ! out=$(kubectl -n "$NAMESPACE" get deployment "$DEPLOYMENT" 2>&1); then
+            if grep -q NotFound <<<"$out"; then
+              echo "::error::deployment/$DEPLOYMENT tidak ada di $NAMESPACE — apply manifestnya dulu (easyrun-ops)"
+            else
+              echo "::error::gagal membaca deployment/$DEPLOYMENT: $out"
+            fi
+            exit 1
+          fi
+          prev=$(kubectl -n "$NAMESPACE" get deployment "$DEPLOYMENT" \
+            -o jsonpath="{.spec.template.spec.containers[?(@.name==\"$CONTAINER\")].image}")
+          if [ -z "$prev" ]; then
+            echo "::error::container '$CONTAINER' tidak ada di deployment/$DEPLOYMENT"
+            exit 1
+          fi
+          rev=$(kubectl -n "$NAMESPACE" get deployment "$DEPLOYMENT" \
+            -o jsonpath='{.metadata.annotations.deployment\.kubernetes\.io/revision}')
+          echo "sebelumnya: $prev (revisi ${rev:-?})"
+          {
+            echo "PREV_IMAGE=$prev"
+            echo "PREV_REVISION=$rev"
+          } >> "$GITHUB_ENV"
+          if [ "$prev" = "$NEW_IMAGE" ]; then
+            echo "image sudah sama — tidak ada yang di-deploy"
+            {
+              echo "SKIP=true"
+              echo "RESULT=tidak berubah (image sudah terpasang)"
+            } >> "$GITHUB_ENV"
+          fi
+
+      - name: Set image & tunggu rollout (undo bila gagal)
+        if: env.SKIP != 'true'
+        run: |
+          set -euo pipefail
+          echo "deploy: $NEW_IMAGE"
+          kubectl -n "$NAMESPACE" set image "deployment/$DEPLOYMENT" "$CONTAINER=$NEW_IMAGE"
+          if kubectl -n "$NAMESPACE" rollout status "deployment/$DEPLOYMENT" --timeout=420s; then
+            echo "RESULT=berhasil" >> "$GITHUB_ENV"
+            exit 0
+          fi
+          echo "::error::rollout gagal — undo ke revisi ${PREV_REVISION:-sebelumnya}"
+          undo=(kubectl -n "$NAMESPACE" rollout undo "deployment/$DEPLOYMENT")
+          [ -n "$PREV_REVISION" ] && undo+=("--to-revision=$PREV_REVISION")
+          if "${undo[@]}" && kubectl -n "$NAMESPACE" rollout status "deployment/$DEPLOYMENT" --timeout=420s; then
+            echo "RESULT=gagal — undo ke revisi ${PREV_REVISION:-sebelumnya} berhasil" >> "$GITHUB_ENV"
+          else
+            echo "::error::UNDO GAGAL — deployment/$DEPLOYMENT perlu ditangani manual"
+            echo "RESULT=gagal — UNDO JUGA GAGAL, tangani manual" >> "$GITHUB_ENV"
+          fi
+          exit 1
+
+      - name: Ringkasan
+        if: always()
+        run: |
+          {
+            echo "### deploy-primary: \`${DEPLOYMENT}\` (${NAMESPACE})"
+            echo ""
+            echo "| | |"
+            echo "|---|---|"
+            echo "| Hasil | ${RESULT:-tidak sampai rollout} |"
+            echo "| Container | \`${CONTAINER}\` |"
+            echo "| Tag | \`${TAG:-?}\` |"
+            echo "| Sebelum | \`${PREV_IMAGE:-?}\` (revisi ${PREV_REVISION:-?}) |"
+            echo "| Sesudah (target) | \`${NEW_IMAGE:-?}\` |"
+          } >> "$GITHUB_STEP_SUMMARY"
