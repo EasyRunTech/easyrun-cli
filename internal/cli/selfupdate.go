@@ -7,9 +7,10 @@ import (
 	"path/filepath"
 )
 
-// installerURL — skrip pemasang yang sama dengan instruksi di README. Bisa
+// installerURL — skrip pemasang yang sama dengan instruksi di README, disajikan
+// server distribusi (repo GitHub-nya privat, raw.githubusercontent tidak bisa). Bisa
 // diganti lewat env untuk mirror/uji lokal.
-const installerURL = "https://raw.githubusercontent.com/EasyRunTech/easyrun-cli/main/install.sh"
+const installerURL = "https://easyrun.io/cli/install.sh"
 
 const envInstallerURL = "EASYRUN_INSTALLER_URL"
 

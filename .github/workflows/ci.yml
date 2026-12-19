@@ -5,6 +5,11 @@ on:
   push:
     branches: [main]
 
+# Modul github.com/EasyRunTech/* privat: lewati proxy/sumdb publik dan ambil
+# dari GitHub dengan token baca (secret MODULE_READ_TOKEN, lihat README).
+env:
+  GOPRIVATE: github.com/EasyRunTech/*
+
 jobs:
   go:
     runs-on: ubuntu-latest
@@ -13,6 +18,12 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
+      - name: Akses modul privat
+        env:
+          MODULE_READ_TOKEN: ${{ secrets.MODULE_READ_TOKEN }}
+        run: |
+          : "${MODULE_READ_TOKEN:?secret MODULE_READ_TOKEN belum di-set (token baca modul github.com/EasyRunTech/*)}"
+          git config --global url."https://x-access-token:${MODULE_READ_TOKEN}@github.com/EasyRunTech/".insteadOf "https://github.com/EasyRunTech/"
       - name: gofmt
         run: test -z "$(gofmt -l .)" || { gofmt -l .; exit 1; }
       - run: go vet ./...
@@ -25,7 +36,22 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
+      - name: Akses modul privat
+        env:
+          MODULE_READ_TOKEN: ${{ secrets.MODULE_READ_TOKEN }}
+        run: |
+          : "${MODULE_READ_TOKEN:?secret MODULE_READ_TOKEN belum di-set (token baca modul github.com/EasyRunTech/*)}"
+          git config --global url."https://x-access-token:${MODULE_READ_TOKEN}@github.com/EasyRunTech/".insteadOf "https://github.com/EasyRunTech/"
       - name: shellcheck
         run: shellcheck install.sh scripts/test-install.sh
       - name: Uji pemasang terhadap server lokal
         run: bash scripts/test-install.sh
+
+  dist:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      # Bangun image distribusi dengan isi tiruan lalu periksa content-type,
+      # cache, dan rootfs hanya-baca — tanpa push.
+      - name: Uji image server distribusi
+        run: bash scripts/test-dist.sh
