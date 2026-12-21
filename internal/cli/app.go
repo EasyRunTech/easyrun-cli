@@ -73,6 +73,9 @@ type App struct {
 	Getwd func() (string, error)
 	// StdinIsTerminal — stdin terminal interaktif? nil = periksa a.Stdin.
 	StdinIsTerminal func() bool
+	// Git — jalankan git di dir (uji); nil = git dari LookPath. Dipakai
+	// `deploy`/`builds` untuk membaca remote, HEAD, dan easyrun.app.
+	Git func(ctx context.Context, dir string, args ...string) (string, error)
 
 	// sshUser — hanya untuk uji ujung-ke-ujung dengan sshd lokal (sshd
 	// non-root hanya melayani pengguna yang menjalankannya); "" = ubuntu.
@@ -152,6 +155,8 @@ func init() {
 		{"claude", "claude <box> <pane> <aksi>", "Claude Code di box, berkas & perintah di laptop", claudeMore, (*App).cmdClaude},
 		{"expose", "expose <port> [--name NAMA] [--host HOST] [--rewrite-host]", "buka aplikasi lokal ke internet (alamat publik https)", exposeMore, (*App).cmdExpose},
 		{"tunnels", "tunnels [rm <nama>]", "daftar tunnel publik, atau hapus satu", tunnelsMore, (*App).cmdTunnels},
+		{"deploy", "deploy [--app ID] [--commit SHA] [--follow]", "bangun & pasang aplikasi dari repo GitHub tautannya", deployMore, (*App).cmdDeploy},
+		{"builds", "builds [list|logs] [--app ID]", "riwayat deploy dan log build aplikasi", buildsMore, (*App).cmdBuilds},
 	}
 }
 
@@ -179,6 +184,8 @@ Contoh:
   easyrun claude uji-box w1 attach     claude di box, berkas di folder ini
   easyrun expose 3000                  alamat publik https untuk port 3000 laptop ini
   easyrun expose 5173 --name demo --rewrite-host
+  easyrun deploy --app pv-toko --follow   bangun dari repo tautan, ikuti sampai terpasang
+  easyrun builds logs -f --app pv-toko    log build deploy terbaru
 
 Opsi global (sebelum nama perintah):
   --config-dir DIR   folder konfigurasi (menggantikan %s)
