@@ -37,9 +37,16 @@ const (
 	// deployPollFailMax — gangguan beruntun (jaringan/5xx) yang ditoleransi
 	// saat memeriksa status sebelum --follow menyerah.
 	deployPollFailMax = 5
-	// deployLogAttempts — percobaan membuka log build saat --follow (log
-	// bisa belum tersedia tepat setelah build dibuat).
+	// deployLogAttempts — percobaan beruntun membuka log build yang gagal
+	// (5xx/jaringan) atau putus tanpa membawa baris baru sebelum menyerah.
+	// "Belum tersedia" (build antre, pod belum ada) tidak dihitung.
 	deployLogAttempts = 3
+	// buildStartWait — `builds logs -f --deploy` menunggu selama ini sampai
+	// deploy punya build (404 github_no_build: deploy masih antre/menyiapkan).
+	buildStartWait = 5 * time.Minute
+	// buildSettleMax — setelah log build habis, status build ditunggu final
+	// selama ini (push + verifikasi image terjadi sesudah log berakhir).
+	buildSettleMax = 10 * time.Minute
 	// gitTimeout — batas satu perintah git lokal.
 	gitTimeout = 5 * time.Second
 )
@@ -50,8 +57,8 @@ const deployMore = `  --app ID        id aplikasi (pv-…). Bawaan: env ` + EnvA
   -f, --follow    ikuti sampai selesai: status ke stderr, log build ke stdout;
                   kode keluar ≠ 0 bila build/deploy gagal, dibatalkan, atau digantikan
   Tanpa --commit/--latest: bila folder ini repo git yang remote-nya repo tautan,
-  yang dibangun commit HEAD lokal (harus sudah di-push); selain itu commit terbaru
-  branch tautan. Aplikasi harus sudah ditautkan ke repo lewat panel EasyRun, dan
+  yang dibangun commit HEAD lokal (harus sudah di-push dan termuat di branch
+  tautan); selain itu commit terbaru branch tautan. Aplikasi harus sudah ditautkan ke repo lewat panel EasyRun, dan
   hanya owner tenant yang boleh memicu deploy.
 `
 
@@ -59,7 +66,7 @@ const buildsMore = `  list [--app ID]                        riwayat deploy apli
   logs [-f] [--deploy ID] [--app ID]     log build ke stdout
     -f, --follow   ikuti sampai build selesai; kode keluar ≠ 0 bila build gagal
     --deploy ID    id deploy (dari ` + "`easyrun deploy`" + ` atau ` + "`easyrun builds list`" + `);
-                   tanpa ini: deploy terbaru aplikasi yang punya build
+                   tanpa ini: deploy terbaru aplikasi (dengan -f menunggu build-nya mulai)
   --app: lihat ` + "`easyrun deploy --help`" + `. Tanpa sub-perintah = list.
 `
 
@@ -203,10 +210,21 @@ func (e *unpushedError) Error() string {
 	return fmt.Sprintf("commit HEAD lokal %s belum di-push ke %s, jadi tidak bisa dibangun — jalankan `git push` dulu, atau pakai --latest (commit terbaru branch tautan) / --commit <sha>", short(e.sha), e.repo)
 }
 
+// offBranchError — HEAD lokal sudah di-push, tetapi tidak termuat di branch
+// tautan: memasangnya diam-diam berarti memasang kode di luar branch itu.
+type offBranchError struct{ sha, repo, branch string }
+
+func (e *offBranchError) Error() string {
+	return fmt.Sprintf("commit HEAD lokal %s tidak termuat di branch tautan %s (%s) menurut ref remote di repo ini — pakai --latest untuk commit terbaru branch %s, atau --commit %s bila memang commit ini yang mau dipasang (bila commit sudah masuk branch itu, jalankan `git fetch` dulu)", short(e.sha), e.branch, e.repo, e.branch, short(e.sha))
+}
+
 // localCommit — commit HEAD repo git di folder ini BILA salah satu remote-nya
 // adalah repo tautan; "" bila bukan (bukan repo git, git tidak ada, atau
 // repo lain). HEAD yang tidak termuat di branch remote mana pun (belum
-// di-push) → *unpushedError: build pasti gagal mengambil sumbernya.
+// di-push) → *unpushedError: build pasti gagal mengambil sumbernya. HEAD
+// yang sudah di-push tetapi tidak termuat di branch tautan pada remote yang
+// cocok → *offBranchError: tanpa flag, yang dipasang tidak boleh keluar dari
+// branch tautan (panel tidak memeriksa commit_sha terhadap branch).
 func (a *App) localCommit(ctx context.Context, link *api.GitHubLink) (string, error) {
 	want := strings.ToLower(strings.TrimSpace(link.RepoFullName))
 	if want == "" {
@@ -216,13 +234,13 @@ func (a *App) localCommit(ctx context.Context, link *api.GitHubLink) (string, er
 	if err != nil {
 		return "", nil
 	}
-	match := false
+	var names []string
 	for _, ln := range strings.Split(remotes, "\n") {
 		if f := strings.Fields(ln); len(f) == 2 && githubRepoOf(f[1]) == want {
-			match = true
+			names = append(names, strings.TrimSuffix(strings.TrimPrefix(f[0], "remote."), ".url"))
 		}
 	}
-	if !match {
+	if len(names) == 0 {
 		return "", nil
 	}
 	sha, err := a.git(ctx, "rev-parse", "HEAD")
@@ -231,6 +249,18 @@ func (a *App) localCommit(ctx context.Context, link *api.GitHubLink) (string, er
 	}
 	if branches, err := a.git(ctx, "branch", "-r", "--contains", sha); err == nil && branches == "" {
 		return "", &unpushedError{sha: sha, repo: api.Clean(link.RepoFullName)}
+	}
+	// Nama branch tidak bisa memuat karakter pola (*, ?, [), jadi --list di
+	// sini pencocokan persis. Bila pemeriksaannya sendiri gagal, deploy tetap
+	// jalan (sama seperti pemeriksaan push di atas).
+	if branch := strings.TrimSpace(link.Branch); branch != "" && !strings.ContainsAny(branch, "*?[\\ ") {
+		args := []string{"branch", "-r", "--contains", sha, "--list"}
+		for _, n := range names {
+			args = append(args, n+"/"+branch)
+		}
+		if on, err := a.git(ctx, args...); err == nil && on == "" {
+			return "", &offBranchError{sha: sha, repo: api.Clean(link.RepoFullName), branch: api.Clean(branch)}
+		}
 	}
 	return sha, nil
 }
@@ -326,11 +356,11 @@ func deployErrorText(code string) string {
 		return "kuota menit build tenant untuk bulan ini sudah habis"
 	case "build_lost":
 		return "status build tidak lagi terbaca di platform — jalankan deploy lagi"
-	case "build_build_failed":
+	case "build_build_failed", "build_failed":
 		return "build gagal: ada langkah di Dockerfile yang gagal — periksa log build"
 	case "build_fetch_failed":
 		return "sumber tidak bisa diambil dari GitHub — pastikan commit sudah di-push dan GitHub App EasyRun masih punya akses ke repo"
-	case "build_timeout":
+	case "build_timeout", "build_timed_out":
 		return "build melewati batas waktu — percepat build (cache, image dasar lebih kecil) atau coba lagi"
 	case "build_out_of_memory":
 		return "build kehabisan memori — kurangi pekerjaan paralel saat build atau perkecil langkah yang berat"
@@ -340,6 +370,8 @@ func deployErrorText(code string) string {
 		return "pekerjaan build hilang di platform — jalankan deploy lagi"
 	case "build_image_missing":
 		return "image hasil build tidak ditemukan di registry — jalankan deploy lagi"
+	case "build_verify_failed":
+		return "image selesai dibangun, tetapi verifikasinya di registry gagal — jalankan deploy lagi"
 	case "build_queue_timeout":
 		return "build terlalu lama menunggu giliran — coba lagi nanti"
 	case "build_source_token_missing":
@@ -404,12 +436,36 @@ func cleanLogLine(s string) string {
 	}, s)
 }
 
-// streamLogs — alirkan log build deploy ke stdout.
-func (a *App) streamLogs(ctx context.Context, c *api.Client, deployID string, follow bool) (ended bool, err error) {
+// logCursor — jumlah baris log build satu deploy yang sudah dicetak. Platform
+// selalu mengirim log dari awal tiap sambungan, jadi saat menyambung ulang
+// baris sebanyak itu dilewati supaya tidak tercetak dua kali.
+type logCursor struct{ printed int }
+
+// streamLogs — alirkan log build deploy ke stdout, melewati baris yang sudah
+// dicetak sambungan sebelumnya (cur).
+func (a *App) streamLogs(ctx context.Context, c *api.Client, deployID string, follow bool, cur *logCursor) (ended bool, err error) {
+	seen := 0
 	return c.BuildLogs(ctx, deployID, follow, func(line string) error {
-		_, err := fmt.Fprintln(a.Stdout, cleanLogLine(line))
-		return err
+		if seen++; seen <= cur.printed {
+			return nil
+		}
+		if _, err := fmt.Fprintln(a.Stdout, cleanLogLine(line)); err != nil {
+			return err
+		}
+		cur.printed = seen
+		return nil
 	})
+}
+
+// logsNotReady — log build BELUM tersedia (bukan galat): deploy belum punya
+// build (404 github_no_build), atau build masih antre / pod build belum
+// dibuat (409 orchestrator, diteruskan panel tanpa data.reason).
+func logsNotReady(err error) bool {
+	var ae *api.Error
+	if !errors.As(err, &ae) {
+		return false
+	}
+	return ae.Reason == api.ReasonGitHubNoBuild || (ae.Status == http.StatusConflict && ae.Reason == "")
 }
 
 // ---------- easyrun deploy ----------
@@ -486,31 +542,52 @@ func (a *App) cmdDeploy(ctx context.Context, args []string) int {
 func (a *App) followDeploy(ctx context.Context, c *api.Client, app string, dep api.GitHubDeploy) int {
 	id := dash(dep.ID)
 	start := a.Now()
+	// logsDone — log tidak diambil lagi: sudah lengkap (event end) atau menyerah.
 	last, logsDone, logTries, fails := "", false, 0, 0
+	var cur logCursor
 	for {
 		if dep.Status != last {
 			last = dep.Status
 			fmt.Fprintf(a.Stderr, "easyrun: deploy %s: %s\n", id, deployStatusText(dep.Status))
 		}
 		if api.DeployFinal(dep.Status) {
+			if dep.BuildID != "" && !logsDone {
+				// Sisa log yang belum sempat tercetak (aliran putus, atau
+				// build selesai sebelum log bisa dibuka). Gagal di sini tidak
+				// mengubah hasil; deployOutcome menunjuk ke `builds logs`.
+				_, _ = a.streamLogs(ctx, c, dep.ID, false, &cur)
+			}
 			return a.deployOutcome(ctx, c, dep)
 		}
 		if dep.BuildID != "" && !logsDone {
-			logTries++
-			ended, err := a.streamLogs(ctx, c, dep.ID, true)
+			before := cur.printed
+			ended, err := a.streamLogs(ctx, c, dep.ID, true, &cur)
+			if cur.printed > before {
+				logTries = 0
+			}
 			switch {
 			case ended:
 				logsDone = true
 			case ctx.Err() != nil:
 				return a.followStopped(id, ctx.Err())
-			case err == nil:
-				// Aliran habis tanpa penutup; menyambung ulang akan
-				// mengulang log dari awal, jadi cukup status yang diikuti.
-				logsDone = true
-				fmt.Fprintf(a.Stderr, "easyrun: aliran log build terputus sebelum selesai; status tetap diikuti (log lengkap: easyrun builds logs --deploy %s)\n", id)
-			case logTries >= deployLogAttempts || isReason(err, api.ReasonGitHubBuildDisabled):
+			case logsNotReady(err):
+				// Build masih antre / pod belum ada: coba lagi siklus berikut,
+				// selama deploy belum final, tanpa menghitung percobaan.
+			case isReason(err, api.ReasonGitHubBuildDisabled):
 				logsDone = true
 				fmt.Fprintf(a.Stderr, "easyrun: log build tidak bisa diambil: %s; status tetap diikuti\n", explainGitHub(err))
+			default:
+				// Galat sungguhan atau aliran putus tanpa penutup (panel
+				// memutus tiap sambungan setelah 30 menit): sambung ulang
+				// siklus berikut; baris yang sudah tercetak dilewati.
+				if logTries++; logTries >= deployLogAttempts {
+					logsDone = true
+					if err == nil {
+						fmt.Fprintf(a.Stderr, "easyrun: aliran log build terus terputus; status tetap diikuti (log lengkap: easyrun builds logs --deploy %s)\n", id)
+					} else {
+						fmt.Fprintf(a.Stderr, "easyrun: log build tidak bisa diambil: %s; status tetap diikuti\n", explainGitHub(err))
+					}
+				}
 			}
 		}
 		if a.Now().Sub(start) > deployFollowMax {
@@ -713,60 +790,204 @@ func (a *App) buildsLogs(ctx context.Context, args []string) int {
 		return a.fail("", err)
 	}
 	if deployID == "" {
-		st, err := c.GitHubLinkState(ctx, api.TargetAppSource, app)
-		if err != nil {
-			return a.failGitHub("mencari deploy terbaru "+app, err)
+		var code int
+		if deployID, code = a.latestBuildDeploy(ctx, c, app, follow); deployID == "" {
+			return code
 		}
-		for _, x := range st.Deploys {
-			if x.BuildID != "" {
-				deployID = x.ID
-				break
-			}
-		}
-		if deployID == "" {
-			fmt.Fprintf(a.Stderr, "easyrun: belum ada deploy dengan build untuk %s — build muncul setelah deploy mulai dikerjakan (lihat: easyrun builds list --app %s)\n", app, app)
-			return 1
-		}
-		fmt.Fprintf(a.Stderr, "easyrun: log build deploy %s\n", dash(deployID))
+	}
+	if follow {
+		return a.followBuild(ctx, c, deployID)
 	}
 	id := dash(deployID)
-	ended, err := a.streamLogs(ctx, c, deployID, follow)
+	ended, err := a.streamLogs(ctx, c, deployID, false, &logCursor{})
 	if err != nil {
 		return a.failGitHub("mengambil log build deploy "+id, err)
 	}
-	if !follow {
-		if !ended {
-			fmt.Fprintf(a.Stderr, "easyrun: aliran log build deploy %s terputus sebelum selesai — ulangi perintahnya\n", id)
-			return 1
-		}
-		return 0
-	}
-	// -f: kode keluar mengikuti hasil build.
-	b, err := c.DeployBuild(ctx, deployID)
-	if err != nil {
-		return a.failGitHub("memeriksa hasil build deploy "+id, err)
-	}
-	switch {
-	case b.Status == api.BuildSucceeded:
-		fmt.Fprintf(a.Stderr, "easyrun: build deploy %s berhasil%s\n", id, buildStats(b))
-		return 0
-	case api.BuildFinal(b.Status):
-		msg := deployErrorText("build_" + b.ErrorCode)
-		switch {
-		case b.Status == api.BuildCancelled:
-			msg = "build dibatalkan atau digantikan build yang lebih baru"
-		case b.ErrorCode == "" && b.Status == api.BuildTimedOut:
-			msg = deployErrorText("build_timeout")
-		case b.ErrorCode == "":
-			msg = "build gagal — periksa log di atas"
-		}
-		if b.ErrorMessage != "" {
-			msg += " — rincian: " + cleanLogLine(api.Clean(b.ErrorMessage))
-		}
-		fmt.Fprintf(a.Stderr, "easyrun: build deploy %s gagal: %s\n", id, msg)
+	if !ended {
+		fmt.Fprintf(a.Stderr, "easyrun: aliran log build deploy %s terputus sebelum selesai — ulangi perintahnya\n", id)
 		return 1
 	}
-	fmt.Fprintf(a.Stderr, "easyrun: aliran log terputus sementara build deploy %s masih berjalan — ulangi: easyrun builds logs -f --deploy %s\n", id, id)
+	return 0
+}
+
+// latestBuildDeploy — deploy yang log build-nya dimaksud `builds logs` tanpa
+// --deploy: deploy TERBARU aplikasi. Bila deploy terbaru masih berjalan dan
+// belum punya build: dengan -f ditunggu sampai build-nya ada; tanpa -f galat
+// (tidak mundur diam-diam ke deploy lama). Deploy terbaru yang berakhir tanpa
+// build: dengan -f dan gagal/dibatalkan/digantikan → galat (kode keluar -f
+// mengikuti deploy terbaru); selain itu deploy sebelumnya yang punya build,
+// disebut jelas di stderr. id "" = keluar dengan code.
+func (a *App) latestBuildDeploy(ctx context.Context, c *api.Client, app string, follow bool) (id string, code int) {
+	start := a.Now()
+	waiting, fails := false, 0
+	for {
+		st, err := c.GitHubLinkState(ctx, api.TargetAppSource, app)
+		if err != nil {
+			if fails++; waiting && ctx.Err() == nil && fails < deployPollFailMax && transient(err) {
+				if err := a.Sleep(ctx, deployPollInterval); err != nil {
+					return "", a.fail("", err)
+				}
+				continue
+			}
+			return "", a.failGitHub("mencari deploy terbaru "+app, err)
+		}
+		fails = 0
+		if len(st.Deploys) == 0 {
+			fmt.Fprintf(a.Stderr, "easyrun: belum ada deploy dengan build untuk %s — mulai dengan: easyrun deploy --app %s\n", app, app)
+			return "", 1
+		}
+		top := st.Deploys[0]
+		topID := dash(top.ID)
+		switch {
+		case top.BuildID != "":
+			fmt.Fprintf(a.Stderr, "easyrun: log build deploy %s\n", topID)
+			return top.ID, 0
+		case !api.DeployFinal(top.Status):
+			if !follow {
+				fmt.Fprintf(a.Stderr, "easyrun: deploy terbaru %s masih %s dan build-nya belum mulai — tunggu dan ikuti dengan: easyrun builds logs -f --app %s\n", topID, deployStatusText(top.Status), app)
+				return "", 1
+			}
+			if !waiting {
+				waiting = true
+				fmt.Fprintf(a.Stderr, "easyrun: menunggu build deploy %s mulai (status: %s)…\n", topID, deployStatusText(top.Status))
+			}
+			if a.Now().Sub(start) > deployFollowMax {
+				fmt.Fprintf(a.Stderr, "easyrun: build deploy %s belum mulai setelah %s — berhenti menunggu; periksa: easyrun builds list --app %s\n", topID, deployFollowMax, app)
+				return "", 1
+			}
+			if err := a.Sleep(ctx, deployPollInterval); err != nil {
+				return "", a.fail("", err)
+			}
+			continue
+		}
+		// Deploy terbaru sudah berakhir tanpa pernah punya build.
+		if follow {
+			switch top.Status {
+			case api.DeployFailed:
+				fmt.Fprintf(a.Stderr, "easyrun: deploy terbaru %s gagal sebelum build mulai: %s\n", topID, deployErrorText(top.ErrorCode))
+				return "", 1
+			case api.DeployCancelled, api.DeploySuperseded:
+				fmt.Fprintf(a.Stderr, "easyrun: deploy terbaru %s berakhir tanpa build (%s) — lihat: easyrun builds list --app %s\n", topID, deployStatusText(top.Status), app)
+				return "", 1
+			}
+		}
+		for _, x := range st.Deploys[1:] {
+			if x.BuildID != "" {
+				fmt.Fprintf(a.Stderr, "easyrun: deploy terbaru %s (%s) tidak punya build; menampilkan log build deploy sebelumnya %s\n", topID, deployStatusText(top.Status), dash(x.ID))
+				return x.ID, 0
+			}
+		}
+		fmt.Fprintf(a.Stderr, "easyrun: belum ada deploy dengan build untuk %s — build muncul setelah deploy mulai dikerjakan (lihat: easyrun builds list --app %s)\n", app, app)
+		return "", 1
+	}
+}
+
+// followBuild — `builds logs -f`: log build ke stdout sampai habis, lalu
+// kode keluar mengikuti hasil build. Build yang belum ada/antre ditunggu;
+// aliran yang putus disambung ulang (baris yang sudah tercetak dilewati);
+// setelah log habis status build ditunggu sampai final (push dan verifikasi
+// image terjadi SESUDAH log berakhir).
+func (a *App) followBuild(ctx context.Context, c *api.Client, deployID string) int {
+	id := dash(deployID)
+	what := "mengambil log build deploy " + id
+	start := a.Now()
+	var cur logCursor
+	var endedAt, noBuildSince time.Time
+	ended, waiting, logTries, fails := false, false, 0, 0
+	for {
+		var logErr error
+		stale := false
+		if !ended {
+			before := cur.printed
+			ended, logErr = a.streamLogs(ctx, c, deployID, true, &cur)
+			if cur.printed > before {
+				logTries = 0
+			}
+			switch {
+			case ended:
+				endedAt = a.Now()
+			case ctx.Err() != nil:
+				return a.failGitHub(what, ctx.Err())
+			case logsNotReady(logErr):
+				if isReason(logErr, api.ReasonGitHubNoBuild) {
+					if noBuildSince.IsZero() {
+						noBuildSince = a.Now()
+					} else if a.Now().Sub(noBuildSince) > buildStartWait {
+						return a.failGitHub(what, logErr)
+					}
+				}
+				if !waiting {
+					waiting = true
+					fmt.Fprintf(a.Stderr, "easyrun: build deploy %s belum mulai — menunggu…\n", id)
+				}
+				logErr = nil
+			case logErr != nil && !transient(logErr):
+				return a.failGitHub(what, logErr)
+			default:
+				logTries++
+				stale = logTries >= deployLogAttempts
+			}
+		}
+		b, err := c.DeployBuild(ctx, deployID)
+		switch {
+		case err == nil:
+			fails = 0
+			if api.BuildFinal(b.Status) {
+				if !ended {
+					// Sisa log yang belum tercetak (potret; build sudah selesai).
+					if done, _ := a.streamLogs(ctx, c, deployID, false, &cur); !done {
+						fmt.Fprintf(a.Stderr, "easyrun: log build deploy %s mungkin belum lengkap — log lengkap: easyrun builds logs --deploy %s\n", id, id)
+					}
+				}
+				return a.buildOutcome(id, b)
+			}
+		case ctx.Err() != nil:
+			return a.failGitHub(what, ctx.Err())
+		case logsNotReady(err):
+			// Deploy belum punya build; batas tunggunya dihitung di atas.
+		default:
+			if fails++; fails >= deployPollFailMax || !transient(err) {
+				return a.failGitHub("memeriksa hasil build deploy "+id, err)
+			}
+		}
+		switch {
+		case stale && logErr != nil:
+			return a.failGitHub(what, logErr)
+		case stale:
+			fmt.Fprintf(a.Stderr, "easyrun: aliran log terputus sementara build deploy %s masih berjalan — ulangi: easyrun builds logs -f --deploy %s\n", id, id)
+			return 1
+		case ended && a.Now().Sub(endedAt) > buildSettleMax:
+			fmt.Fprintf(a.Stderr, "easyrun: log build deploy %s sudah habis, tetapi hasil build belum final setelah %s — periksa: easyrun builds list\n", id, buildSettleMax)
+			return 1
+		case a.Now().Sub(start) > deployFollowMax:
+			fmt.Fprintf(a.Stderr, "easyrun: build deploy %s belum selesai setelah %s — berhenti menunggu; periksa: easyrun builds list\n", id, deployFollowMax)
+			return 1
+		}
+		if err := a.Sleep(ctx, deployPollInterval); err != nil {
+			return a.failGitHub(what, err)
+		}
+	}
+}
+
+// buildOutcome — kalimat penutup dan kode keluar untuk build berstatus final.
+func (a *App) buildOutcome(id string, b *api.Build) int {
+	if b.Status == api.BuildSucceeded {
+		fmt.Fprintf(a.Stderr, "easyrun: build deploy %s berhasil%s\n", id, buildStats(b))
+		return 0
+	}
+	msg := deployErrorText("build_" + b.ErrorCode)
+	switch {
+	case b.Status == api.BuildCancelled:
+		msg = "build dibatalkan atau digantikan build yang lebih baru"
+	case b.ErrorCode == "" && b.Status == api.BuildTimedOut:
+		msg = deployErrorText("build_timeout")
+	case b.ErrorCode == "":
+		msg = "build gagal — periksa log di atas"
+	}
+	if b.ErrorMessage != "" {
+		msg += " — rincian: " + cleanLogLine(api.Clean(b.ErrorMessage))
+	}
+	fmt.Fprintf(a.Stderr, "easyrun: build deploy %s gagal: %s\n", id, msg)
 	return 1
 }
 

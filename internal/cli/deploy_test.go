@@ -171,6 +171,7 @@ const (
 	gitRemotes  = `config --get-regexp ^remote\..*\.url$`
 	gitHead     = "rev-parse HEAD"
 	gitContains = "branch -r --contains " + headSHA
+	gitOnBranch = gitContains + " --list origin/main"
 	gitApp      = "config --get easyrun.app"
 )
 
@@ -290,6 +291,7 @@ func TestDeployCommitLokal(t *testing.T) {
 		gitRemotes:  "remote.upstream.url https://example.com/lain/repo.git\nremote.origin.url git@github.com:contoh/toko.git",
 		gitHead:     headSHA,
 		gitContains: "  origin/main",
+		gitOnBranch: "  origin/main",
 	}
 	t.Run("remote cocok dan sudah di-push", func(t *testing.T) {
 		h := newHarness(t)
@@ -347,6 +349,30 @@ func TestDeployCommitLokal(t *testing.T) {
 			t.Fatalf("--commit: kode %d\n%s", code, h.stderr)
 		}
 	})
+	t.Run("sudah di-push tetapi di luar branch tautan", func(t *testing.T) {
+		h := newHarness(t)
+		h.loggedIn(t)
+		// HEAD ada di origin/fitur-x (dan di remote lain), bukan di origin/main.
+		h.a.Git = fakeGit(map[string]string{gitRemotes: cocok[gitRemotes], gitHead: headSHA, gitContains: "  origin/fitur-x\n  upstream/main", gitOnBranch: ""})
+		if code := h.run("deploy", "--app", appID); code != 1 {
+			t.Fatalf("kode %d\n%s", code, h.stderr)
+		}
+		for _, want := range []string{"commit HEAD lokal 0123456 tidak termuat di branch tautan main (Contoh/Toko)", "--latest", "--commit 0123456"} {
+			if !strings.Contains(h.stderr.String(), want) {
+				t.Errorf("stderr tanpa %q:\n%s", want, h.stderr)
+			}
+		}
+		if bodies, _, _ := h.ghState(); len(bodies) != 0 {
+			t.Fatal("commit di luar branch tautan tidak boleh memicu deploy tanpa flag")
+		}
+		// --latest dan --commit tetap jalan.
+		if code := h.run("deploy", "--app", appID, "--latest"); code != 0 {
+			t.Fatalf("--latest: kode %d\n%s", code, h.stderr)
+		}
+		if code := h.run("deploy", "--app", appID, "--commit", headSHA); code != 0 {
+			t.Fatalf("--commit: kode %d\n%s", code, h.stderr)
+		}
+	})
 	t.Run("pemeriksaan push gagal tidak menghalangi", func(t *testing.T) {
 		h := newHarness(t)
 		h.loggedIn(t)
@@ -384,7 +410,7 @@ func TestDeployCommitLokalGitSungguhan(t *testing.T) {
 	h.a.Environ = func() []string {
 		return append(os.Environ(), "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_SYSTEM=/dev/null")
 	}
-	link := &api.GitHubLink{RepoFullName: "Contoh/Toko"}
+	link := &api.GitHubLink{RepoFullName: "Contoh/Toko", Branch: "main"}
 	ctx := context.Background()
 	if sha, err := h.a.localCommit(ctx, link); sha != "" || err != nil {
 		t.Fatalf("bukan repo git: %q %v", sha, err)
@@ -403,6 +429,28 @@ func TestDeployCommitLokalGitSungguhan(t *testing.T) {
 	git("update-ref", "refs/remotes/origin/main", head)
 	if sha, err := h.a.localCommit(ctx, link); sha != head || err != nil {
 		t.Fatalf("sudah di-push: %q %v (mau %s)", sha, err, head)
+	}
+	// Commit baru yang hanya ada di origin/fitur-x: sudah di-push, tetapi di
+	// luar branch tautan (main).
+	git("commit", "-q", "--allow-empty", "-m", "fitur")
+	fitur := git("rev-parse", "HEAD")
+	git("update-ref", "refs/remotes/origin/fitur-x", fitur)
+	var oe *offBranchError
+	if _, err := h.a.localCommit(ctx, link); !errors.As(err, &oe) || oe.sha != fitur || oe.branch != "main" {
+		t.Fatalf("di luar branch tautan: %v", err)
+	}
+	if sha, err := h.a.localCommit(ctx, &api.GitHubLink{RepoFullName: "Contoh/Toko", Branch: "fitur-x"}); sha != fitur || err != nil {
+		t.Fatalf("tautan ke fitur-x: %q %v", sha, err)
+	}
+	// Branch tautan yang sama di remote LAIN (fork) tidak dihitung.
+	git("remote", "add", "fork", "https://github.com/orang/toko.git")
+	git("update-ref", "refs/remotes/fork/main", fitur)
+	if _, err := h.a.localCommit(ctx, link); !errors.As(err, &oe) {
+		t.Fatalf("main di remote lain tidak boleh meloloskan: %v", err)
+	}
+	git("update-ref", "refs/remotes/origin/main", fitur)
+	if sha, err := h.a.localCommit(ctx, link); sha != fitur || err != nil {
+		t.Fatalf("setelah masuk main: %q %v", sha, err)
 	}
 	if sha, err := h.a.localCommit(ctx, &api.GitHubLink{RepoFullName: "contoh/lain"}); sha != "" || err != nil {
 		t.Fatalf("repo lain: %q %v", sha, err)
@@ -553,19 +601,94 @@ func TestDeployFollowGangguan(t *testing.T) {
 			t.Fatalf("peringatan log (%d):\n%s", n, h.stderr)
 		}
 	})
-	t.Run("aliran log putus tanpa end", func(t *testing.T) {
+	t.Run("aliran log putus disambung tanpa baris ganda", func(t *testing.T) {
+		for _, kasar := range []bool{false, true} {
+			h := newHarness(t)
+			h.loggedIn(t)
+			h.p.gh.script(map[int]map[string]any{2: {"status": "building", "build_id": buildID}, 4: {"status": "ready"}})
+			h.p.gh.logs = func(w http.ResponseWriter, r *http.Request, n int) {
+				if n > 1 {
+					sse(w, "log:baris A", "log:baris B", "log:baris C", "end:{}")
+					return
+				}
+				sse(w, "log:baris A", "log:baris B")
+				if kasar {
+					panic(http.ErrAbortHandler) // sambungan diputus di tengah respons
+				}
+			}
+			if code := h.run("deploy", "--app", appID, "--follow"); code != 0 {
+				t.Fatalf("kasar=%v: kode %d\n%s", kasar, code, h.stderr)
+			}
+			if !strings.Contains(h.stdout.String(), "\nbaris A\nbaris B\nbaris C\nDeploy ") || strings.Count(h.stdout.String(), "baris A") != 1 {
+				t.Fatalf("kasar=%v: stdout:\n%s", kasar, h.stdout)
+			}
+			if strings.Contains(h.stderr.String(), "log build") {
+				t.Fatalf("kasar=%v: stderr:\n%s", kasar, h.stderr)
+			}
+			if _, logCalls, _ := h.ghState(); len(logCalls) != 2 {
+				t.Fatalf("kasar=%v: panggilan log: %v", kasar, logCalls)
+			}
+		}
+	})
+	t.Run("aliran log putus lalu deploy selesai: sisa log diambil sekali", func(t *testing.T) {
 		h := newHarness(t)
 		h.loggedIn(t)
 		h.p.gh.script(map[int]map[string]any{2: {"status": "building", "build_id": buildID}, 3: {"status": "ready"}})
-		h.p.gh.logs = func(w http.ResponseWriter, r *http.Request, n int) { sse(w, "log:setengah jalan") }
+		h.p.gh.logs = func(w http.ResponseWriter, r *http.Request, n int) {
+			if n == 1 {
+				sse(w, "log:setengah jalan")
+				return
+			}
+			sse(w, "log:setengah jalan", "log:sisanya", "end:{}")
+		}
 		if code := h.run("deploy", "--app", appID, "--follow"); code != 0 {
 			t.Fatalf("kode %d\n%s", code, h.stderr)
 		}
-		if !strings.Contains(h.stdout.String(), "setengah jalan\n") || !strings.Contains(h.stderr.String(), "aliran log build terputus sebelum selesai") {
+		if !strings.Contains(h.stdout.String(), "\nsetengah jalan\nsisanya\nDeploy ") {
+			t.Fatalf("stdout:\n%s", h.stdout)
+		}
+		id := "dddddddd-0000-4000-8000-000000000001"
+		if _, logCalls, _ := h.ghState(); !reflect.DeepEqual(logCalls, []string{id + "?follow=true", id + "?follow=false"}) {
+			t.Fatalf("panggilan log: %v", logCalls)
+		}
+	})
+	t.Run("aliran terus putus tanpa baris baru: menyerah", func(t *testing.T) {
+		h := newHarness(t)
+		h.loggedIn(t)
+		h.p.gh.script(map[int]map[string]any{2: {"status": "building", "build_id": buildID}, 8: {"status": "ready"}})
+		h.p.gh.logs = func(w http.ResponseWriter, r *http.Request, n int) { sse(w, "log:itu saja") }
+		if code := h.run("deploy", "--app", appID, "--follow"); code != 0 {
+			t.Fatalf("kode %d\n%s", code, h.stderr)
+		}
+		if strings.Count(h.stdout.String(), "itu saja") != 1 || strings.Count(h.stderr.String(), "aliran log build terus terputus") != 1 {
 			t.Fatalf("stdout:\n%s\nstderr:\n%s", h.stdout, h.stderr)
 		}
-		if _, logCalls, _ := h.ghState(); len(logCalls) != 1 {
-			t.Fatalf("log tidak boleh disambung ulang (mengulang dari awal): %v", logCalls)
+		if _, logCalls, _ := h.ghState(); len(logCalls) != deployLogAttempts {
+			t.Fatalf("panggilan log: %v", logCalls)
+		}
+	})
+	t.Run("build masih antre: log ditunggu, tidak dihitung percobaan", func(t *testing.T) {
+		h := newHarness(t)
+		h.loggedIn(t)
+		h.p.gh.script(map[int]map[string]any{2: {"status": "building", "build_id": buildID}, 9: {"status": "ready"}})
+		h.p.gh.logs = func(w http.ResponseWriter, r *http.Request, n int) {
+			switch {
+			case n <= 3:
+				fail(w, 409, "build masih antre")
+			case n <= 5:
+				fail(w, 409, "pod build belum dibuat")
+			default:
+				sse(w, "log:#1 akhirnya jalan", "end:{}")
+			}
+		}
+		if code := h.run("deploy", "--app", appID, "--follow"); code != 0 {
+			t.Fatalf("kode %d\n%s", code, h.stderr)
+		}
+		if !strings.Contains(h.stdout.String(), "#1 akhirnya jalan\n") || strings.Contains(h.stderr.String(), "log build tidak bisa diambil") {
+			t.Fatalf("stdout:\n%s\nstderr:\n%s", h.stdout, h.stderr)
+		}
+		if _, logCalls, _ := h.ghState(); len(logCalls) != 6 {
+			t.Fatalf("panggilan log: %v", logCalls)
 		}
 	})
 	t.Run("status terus gagal", func(t *testing.T) {
@@ -712,6 +835,16 @@ func TestDeployErrorText(t *testing.T) {
 		}
 		seen[got] = code
 	}
+	// Kode yang dibentuk panel dari status build saat orchestrator tidak
+	// mengirim error_code, dan gagal verifikasi registry.
+	for code, same := range map[string]string{"build_timed_out": "build_timeout", "build_failed": "build_build_failed"} {
+		if deployErrorText(code) != deployErrorText(same) {
+			t.Errorf("%s harus berkalimat sama dengan %s: %q", code, same, deployErrorText(code))
+		}
+	}
+	if got := deployErrorText("build_verify_failed"); !strings.Contains(got, "verifikasi") || strings.Contains(got, "(kode ") {
+		t.Errorf("build_verify_failed: %q", got)
+	}
 	if got := deployErrorText("build_kode\x1b[31m_baru"); got != "build gagal (kode build_kode[31m_baru) — periksa log build" {
 		t.Errorf("kode build tak dikenal: %q", got)
 	}
@@ -843,26 +976,169 @@ func TestBuildsLogs(t *testing.T) {
 			t.Fatalf("stdout: %q", h.stdout.String())
 		}
 	})
-	t.Run("tanpa --deploy: deploy terbaru yang punya build", func(t *testing.T) {
+	t.Run("-f menunggu status build final setelah log habis", func(t *testing.T) {
 		h := newHarness(t)
 		h.loggedIn(t)
-		antre := deployJSON("dddddddd-0000-4000-8000-000000000003", "queued")
-		lama := deployJSON("dddddddd-0000-4000-8000-000000000002", "ready")
-		lama["build_id"] = buildID
-		lebihLama := deployJSON("dddddddd-0000-4000-8000-000000000001", "ready")
-		lebihLama["build_id"] = buildID
-		h.p.gh.deploys = []map[string]any{antre, lama, lebihLama}
-		h.env[EnvApp] = appID
+		// Log berakhir saat container build selesai; push + verifikasi image
+		// membuat status build baru final beberapa saat kemudian.
+		h.p.gh.build = map[string]any{"id": buildID, "status": "verifying"}
+		h.p.gh.buildFail = func(http.ResponseWriter) bool {
+			if h.p.gh.buildCalls == 3 {
+				h.p.gh.build = map[string]any{"id": buildID, "status": "succeeded", "wall_seconds": 125}
+			}
+			return false
+		}
+		if code := h.run("builds", "logs", "-f", "--deploy", dep); code != 0 {
+			t.Fatalf("kode %d\n%s", code, h.stderr)
+		}
+		if !strings.Contains(h.stderr.String(), "build deploy "+dep+" berhasil (durasi 2m5s)") || strings.Contains(h.stderr.String(), "terputus") {
+			t.Fatalf("stderr:\n%s", h.stderr)
+		}
+		if _, logCalls, _ := h.ghState(); len(logCalls) != 1 || h.p.gh.buildCalls != 3 || len(h.clock.sleeps) != 2 {
+			t.Fatalf("log %v, build %d, jeda %v", logCalls, h.p.gh.buildCalls, h.clock.sleeps)
+		}
+	})
+	t.Run("-f hasil build tak kunjung final setelah log habis", func(t *testing.T) {
+		h := newHarness(t)
+		h.loggedIn(t)
+		h.p.gh.build = map[string]any{"id": buildID, "status": "verifying"}
+		if code := h.run("builds", "logs", "-f", "--deploy", dep); code != 1 || !strings.Contains(h.stderr.String(), "hasil build belum final setelah 10m0s") {
+			t.Fatalf("kode %d\n%s", code, h.stderr)
+		}
+		if _, logCalls, _ := h.ghState(); len(logCalls) != 1 {
+			t.Fatalf("log tidak boleh dibuka ulang setelah end: %v", logCalls)
+		}
+	})
+	t.Run("-f --deploy menunggu build yang belum ada/antre", func(t *testing.T) {
+		h := newHarness(t)
+		h.loggedIn(t)
+		h.p.gh.build = map[string]any{"id": buildID, "status": "queued"}
+		h.p.gh.buildFail = func(w http.ResponseWriter) bool {
+			if h.p.gh.buildCalls <= 2 {
+				failReason(w, 404, "deploy ini tidak memiliki build", api.ReasonGitHubNoBuild)
+				return true
+			}
+			if h.p.gh.buildCalls >= 5 {
+				h.p.gh.build = map[string]any{"id": buildID, "status": "succeeded"}
+			}
+			return false
+		}
+		h.p.gh.logs = func(w http.ResponseWriter, r *http.Request, n int) {
+			switch {
+			case n <= 2:
+				failReason(w, 404, "deploy ini tidak memiliki build", api.ReasonGitHubNoBuild)
+			case n <= 4:
+				fail(w, 409, "build masih antre")
+			default:
+				sse(w, "log:#1 mulai", "end:{}")
+			}
+		}
+		if code := h.run("builds", "logs", "-f", "--deploy", dep); code != 0 {
+			t.Fatalf("kode %d\n%s", code, h.stderr)
+		}
+		if h.stdout.String() != "#1 mulai\n" || strings.Count(h.stderr.String(), "belum mulai — menunggu") != 1 || !strings.Contains(h.stderr.String(), "berhasil") {
+			t.Fatalf("stdout: %q\nstderr:\n%s", h.stdout.String(), h.stderr)
+		}
+	})
+	t.Run("-f --deploy: deploy tak kunjung punya build", func(t *testing.T) {
+		h := newHarness(t)
+		h.loggedIn(t)
+		no := func(w http.ResponseWriter) {
+			failReason(w, 404, "deploy ini tidak memiliki build", api.ReasonGitHubNoBuild)
+		}
+		h.p.gh.buildFail = func(w http.ResponseWriter) bool { no(w); return true }
+		h.p.gh.logs = func(w http.ResponseWriter, r *http.Request, n int) { no(w) }
+		if code := h.run("builds", "logs", "-f", "--deploy", dep); code != 1 || !strings.Contains(h.stderr.String(), "mengambil log build deploy "+dep+": deploy ini tidak (atau belum) memiliki build") {
+			t.Fatalf("kode %d\n%s", code, h.stderr)
+		}
+		if waited := time.Duration(len(h.clock.sleeps)) * deployPollInterval; waited < buildStartWait || waited > buildStartWait+2*deployPollInterval {
+			t.Fatalf("menunggu %s, mau sekitar %s", waited, buildStartWait)
+		}
+	})
+	t.Run("-f aliran putus kasar disambung tanpa baris ganda", func(t *testing.T) {
+		h := newHarness(t)
+		h.loggedIn(t)
+		h.p.gh.build = map[string]any{"id": buildID, "status": "running"}
+		h.p.gh.logs = func(w http.ResponseWriter, r *http.Request, n int) {
+			if n == 1 {
+				sse(w, "log:baris A", "log:baris B")
+				panic(http.ErrAbortHandler)
+			}
+			h.p.mu.Lock()
+			h.p.gh.build = map[string]any{"id": buildID, "status": "succeeded"}
+			h.p.mu.Unlock()
+			sse(w, "log:baris A", "log:baris B", "log:baris C", "end:{}")
+		}
+		if code := h.run("builds", "logs", "-f", "--deploy", dep); code != 0 {
+			t.Fatalf("kode %d\n%s", code, h.stderr)
+		}
+		if h.stdout.String() != "baris A\nbaris B\nbaris C\n" {
+			t.Fatalf("stdout: %q", h.stdout.String())
+		}
+	})
+	t.Run("tanpa --deploy: selalu deploy terbaru", func(t *testing.T) {
+		const baru, lama = "dddddddd-0000-4000-8000-000000000003", "dddddddd-0000-4000-8000-000000000002"
+		mk := func(status string) (*harness, map[string]any) {
+			h := newHarness(t)
+			h.loggedIn(t)
+			top := deployJSON(baru, status)
+			old := deployJSON(lama, "ready")
+			old["build_id"] = buildID
+			h.p.gh.deploys = []map[string]any{top, old}
+			h.env[EnvApp] = appID
+			return h, top
+		}
+		// Deploy terbaru masih antre, tanpa -f: galat, bukan log deploy lama.
+		h, _ := mk("queued")
+		if code := h.run("builds", "logs"); code != 1 || !strings.Contains(h.stderr.String(), "deploy terbaru "+baru+" masih antre dan build-nya belum mulai") {
+			t.Fatalf("antre tanpa -f: kode %d\n%s", code, h.stderr)
+		}
+		if _, logCalls, _ := h.ghState(); len(logCalls) != 0 {
+			t.Fatalf("log deploy lama tidak boleh diambil: %v", logCalls)
+		}
+		// Dengan -f: menunggu sampai deploy terbaru punya build.
+		h, _ = mk("queued")
+		h.p.gh.script(map[int]map[string]any{2: {"status": "fetching"}, 3: {"status": "building", "build_id": buildID}})
+		if code := h.run("builds", "logs", "-f"); code != 0 {
+			t.Fatalf("antre dengan -f: kode %d\n%s", code, h.stderr)
+		}
+		if _, logCalls, _ := h.ghState(); !reflect.DeepEqual(logCalls, []string{baru + "?follow=true"}) {
+			t.Fatalf("log: %v", logCalls)
+		}
+		if strings.Count(h.stderr.String(), "menunggu build deploy "+baru+" mulai (status: antre)") != 1 || !strings.Contains(h.stderr.String(), "build deploy "+baru+" berhasil") {
+			t.Fatalf("stderr:\n%s", h.stderr)
+		}
+		// Deploy terbaru sudah punya build: itu yang dipakai.
+		h, top := mk("building")
+		top["build_id"] = buildID
 		if code := h.run("builds", "logs"); code != 0 {
 			t.Fatalf("kode %d\n%s", code, h.stderr)
 		}
-		if _, logCalls, _ := h.ghState(); !reflect.DeepEqual(logCalls, []string{"dddddddd-0000-4000-8000-000000000002?follow=false"}) {
+		if _, logCalls, _ := h.ghState(); !reflect.DeepEqual(logCalls, []string{baru + "?follow=false"}) || !strings.Contains(h.stderr.String(), "log build deploy "+baru) {
+			t.Fatalf("log: %v\n%s", logCalls, h.stderr)
+		}
+		// Deploy terbaru gagal sebelum build: -f tidak boleh hijau dari build lama.
+		h, top = mk("failed")
+		top["error_code"] = "build_quota_exceeded"
+		if code := h.run("builds", "logs", "-f"); code != 1 || !strings.Contains(h.stderr.String(), "deploy terbaru "+baru+" gagal sebelum build mulai: kuota menit build") {
+			t.Fatalf("gagal tanpa build: kode %d\n%s", code, h.stderr)
+		}
+		if _, logCalls, _ := h.ghState(); len(logCalls) != 0 {
 			t.Fatalf("log: %v", logCalls)
 		}
-		if !strings.Contains(h.stderr.String(), "log build deploy dddddddd-0000-4000-8000-000000000002") {
-			t.Fatalf("stderr:\n%s", h.stderr)
+		// Tanpa -f (atau deploy terbaru = pasang ulang tanpa build): deploy
+		// sebelumnya yang punya build, disebut jelas.
+		h, _ = mk("failed")
+		if code := h.run("builds", "logs"); code != 0 || !strings.Contains(h.stderr.String(), "deploy terbaru "+baru+" (gagal) tidak punya build; menampilkan log build deploy sebelumnya "+lama) {
+			t.Fatalf("mundur dengan catatan: kode %d\n%s", code, h.stderr)
 		}
-		h.p.gh.deploys = []map[string]any{antre}
+		h, _ = mk("ready")
+		if code := h.run("builds", "logs", "-f"); code != 0 || !strings.Contains(h.stderr.String(), "tidak punya build; menampilkan log build deploy sebelumnya "+lama) {
+			t.Fatalf("pasang ulang: kode %d\n%s", code, h.stderr)
+		}
+		// Tidak ada deploy ber-build sama sekali.
+		h, _ = mk("failed")
+		h.p.gh.deploys = h.p.gh.deploys[:1]
 		if code := h.run("builds", "logs", "--app", appID); code != 1 || !strings.Contains(h.stderr.String(), "belum ada deploy dengan build untuk pv-toko") {
 			t.Fatalf("tanpa build: %d\n%s", code, h.stderr)
 		}
@@ -883,6 +1159,13 @@ func TestBuildsLogs(t *testing.T) {
 		} {
 			h := newHarness(t)
 			h.loggedIn(t)
+			h.p.gh.build = map[string]any{"id": buildID, "status": "running"}
+			if tc.reason == api.ReasonGitHubNoBuild {
+				h.p.gh.buildFail = func(w http.ResponseWriter) bool {
+					failReason(w, tc.status, tc.msg, tc.reason)
+					return true
+				}
+			}
 			h.p.gh.logs = func(w http.ResponseWriter, r *http.Request, n int) {
 				if tc.reason == "" {
 					fail(w, tc.status, tc.msg)
