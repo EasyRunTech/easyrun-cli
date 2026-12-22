@@ -80,6 +80,8 @@ Barisnya harus di atas karena ssh memakai nilai **pertama** yang ditemukannya un
 | `easyrun claude <box> …` | Claude Code di box, berkas & perintah di laptop ini. Lihat [Claude Code di box](#claude-code-di-box-easyrun-claude). |
 | `easyrun expose <port> [--name NAMA] [--host HOST] [--rewrite-host]` | Buka aplikasi lokal ke internet lewat alamat publik https. Lihat [Tunnel publik](#tunnel-publik-easyrun-expose). |
 | `easyrun tunnels [rm <nama>]` | Tabel tunnel publik tenant token CLI ini, yaitu tenant yang aktif saat login disetujui, bukan semua tenant-mu (nama, URL, sementara, status, tersambung, dibuat, id), atau hapus satu (nama atau id). Kolom tersambung berisi `-` bila panel belum mengirim datanya. |
+| `easyrun deploy [--app ID] [--commit SHA] [--latest] [--follow]` | Bangun aplikasi dari repo GitHub tautannya lalu pasang. Lihat [Build dari source](#build-dari-source-easyrun-deploy-easyrun-builds). |
+| `easyrun builds [list] [--app ID]`, `easyrun builds logs [-f] [--deploy ID] [--app ID]` | Riwayat deploy aplikasi, dan log build ke stdout. Lihat [Build dari source](#build-dari-source-easyrun-deploy-easyrun-builds). |
 
 Butuh OpenSSH (`ssh`) di PATH: sudah ada di macOS dan kebanyakan Linux; Windows: fitur "OpenSSH Client".
 
@@ -90,6 +92,7 @@ Env:
 | `EASYRUN_API_URL` | alamat API panel (https; http hanya untuk localhost) | `config.json`, lalu `https://api.easyrun.io` |
 | `EASYRUN_CONFIG_DIR` | folder data easyrun | `~/.easyrun` |
 | `EASYRUN_NO_BROWSER` | isi apa pun supaya `login` tidak membuka browser | — |
+| `EASYRUN_APP` | id aplikasi (`pv-…`) bawaan untuk `deploy` dan `builds` bila `--app` tidak diberikan | `git config easyrun.app` repo ini |
 
 ## Claude Code di box (`easyrun claude`)
 
@@ -186,6 +189,45 @@ Opsi boleh ditulis sebelum atau sesudah `<port>`. `-h`/`--help` di posisi mana p
 - Tunnel bernama hanya dilayani satu sesi. Sambungan baru menggantikan sesi lama di gerbang, jadi `easyrun expose --name demo` yang jalan di dua tempat akan saling memutus terus. Bila panel menandai tunnel yang dipakai ulang masih aktif (field `active`, beserta `last_seen_at` bila ada), easyrun mencetak peringatan sebelum menyambung lalu tetap lanjut. Hentikan salah satu sesinya. Panel lama tanpa field ini tidak memicu peringatan.
 
 Tunnel publik belum tersedia untuk semua tenant. Setiap alasan penolakan panel (`data.reason`) dijelaskan dengan kalimat dan langkah berikutnya: tunnel dimatikan di platform (`tunnel_disabled`; `expose` berhenti), belum diizinkan untuk tenant (`tunnel_not_allowed`), nama tidak sah (`tunnel_name_invalid`), nama/alamat sudah dipakai (`tunnel_name_taken`), batas jumlah tunnel tercapai (`tunnel_limit_reached`, dengan petunjuk `easyrun tunnels`; tunnel yang dinonaktifkan admin ikut dihitung dan disebut namanya), tunnel milik anggota lain (`tunnel_forbidden`; owner org menghapusnya lewat panel, karena lewat CLI "owner" hanya berlaku untuk tenant pribadi), dinonaktifkan admin (`tunnel_revoked`), sudah dihapus (`tunnel_not_found`), dan terlalu banyak permintaan (`rate_limited`, dengan lama tunggunya bila disebut panel). Pesan dari panel dan gerbang dibersihkan dari karakter kendali sebelum dicetak.
+
+## Build dari source (`easyrun deploy`, `easyrun builds`)
+
+Untuk aplikasi pribadi (`pv-…`) yang sudah ditautkan ke repo GitHub lewat panel EasyRun (target `app_source`): platform membangun image dari Dockerfile di commit yang diminta, lalu memasangnya ke aplikasi.
+
+```sh
+easyrun deploy --app pv-toko                  # picu build + pasang, cetak id deploy
+easyrun deploy --app pv-toko --follow         # ikuti sampai selesai (cocok untuk CI)
+easyrun deploy --app pv-toko --commit 1a2b3c4 # bangun commit tertentu
+easyrun builds list --app pv-toko             # riwayat deploy (terbaru dulu)
+easyrun builds logs -f --app pv-toko          # log build deploy terbaru, ikuti sampai selesai
+easyrun builds logs --deploy <id deploy>      # log build satu deploy (potret saat ini)
+git config easyrun.app pv-toko                # sekali per repo: --app tidak perlu diketik lagi
+```
+
+- **Aplikasi.** `--app`, lalu env `EASYRUN_APP`, lalu `git config easyrun.app` di folder ini. Tautan repo, branch, folder, dan Dockerfile diatur di panel; CLI tidak membuat atau mengubah tautan.
+- **Commit yang dibangun.** `--commit SHA` (7–40 karakter hex) bila diberikan. Tanpa itu: bila folder ini repo git yang salah satu remote-nya adalah repo tautan (`github.com/<owner>/<repo>`), yang dibangun commit `HEAD` lokal. Commit itu harus sudah di-push: bila tidak termuat di branch remote mana pun (`git branch -r --contains HEAD` kosong), easyrun berhenti sebelum memicu apa pun dan menyarankan `git push`. Commit itu juga harus termuat di branch tautan pada remote repo tautan (mis. `origin/main`, menurut ref remote di repo lokal): bila kamu sedang di branch lain yang sudah di-push, easyrun berhenti dan menyarankan `--latest` atau `--commit <sha>`, supaya kode di luar branch tautan tidak terpasang tanpa disengaja (`--commit` tetap memasang commit mana pun yang kamu sebut). Di luar repo itu, atau dengan `--latest`, yang dibangun commit terbaru branch tautan di GitHub. Perubahan yang belum di-commit tidak pernah ikut: sumber selalu diambil platform dari GitHub.
+- **`--follow` / `-f`.** Perubahan status dicetak ke stderr (antre → menyiapkan → membangun image → memasang → terpasang), log build ke stdout begitu build ada (selagi build masih antre, log ditunggu; aliran yang terputus disambung ulang tanpa mengulang baris yang sudah dicetak). Kode keluar 0 bila versi baru terpasang atau image menunggu persetujuan tinjauan di panel; 1 bila build/deploy gagal, dibatalkan, digantikan deploy yang lebih baru, panel menolak, atau belum selesai setelah 2 jam. Gangguan sesaat saat memeriksa status (jaringan, 5xx) dicoba ulang sampai 5 kali berturut-turut. Ctrl-C hanya berhenti mengikuti; deploy tetap berjalan di platform (batalkan lewat panel).
+- **`builds logs`.** Tanpa `-f`: log yang sudah ada saat ini, lalu selesai. Dengan `-f`: build yang belum mulai atau masih antre ditunggu (deploy yang belum punya build: paling lama 5 menit), log diikuti sampai habis, lalu status build ditunggu sampai final (image masih diunggah dan diverifikasi setelah log berakhir; paling lama 10 menit). Hasilnya (durasi, ukuran image, atau sebab gagal) dicetak ke stderr dan kode keluar 1 bila build gagal, kehabisan waktu, atau dibatalkan. Tanpa `--deploy`: selalu deploy terbaru aplikasi. Bila deploy terbaru masih berjalan dan build-nya belum mulai, `-f` menunggunya, dan tanpa `-f` easyrun berhenti dengan kode 1 (tidak mundur diam-diam ke deploy lama). Bila deploy terbaru berakhir tanpa build, yang ditampilkan log build deploy sebelumnya dengan catatan di stderr, kecuali `-f` saat deploy terbaru gagal, dibatalkan, atau digantikan: itu kode keluar 1. stdout hanya berisi baris log, jadi aman di-pipe (`| grep`, `> build.log`). Panel membatasi 4 aliran log per tenant dan 30 menit per sambungan; aliran yang terputus selagi build masih berjalan disambung ulang dan baris yang sudah dicetak dilewati (berdasarkan jumlah baris). Bila tiga sambungan beruntun gagal atau tidak membawa baris baru, easyrun berhenti dengan kode 1.
+- **Log tidak dipercaya.** Baris log berasal dari proses build (isi repo), jadi urutan escape terminal (warna, kursor, judul jendela, tautan) dan karakter kendali dibuang sebelum dicetak.
+- **Hak.** Memicu deploy hanya untuk owner tenant; riwayat dan log bisa dibaca anggota. Yang dipakai adalah tenant token CLI ini (tenant yang aktif saat login disetujui).
+
+Penolakan panel (`data.reason`) dijelaskan dengan kalimat dan langkah berikutnya: fitur dimatikan di platform (503 `github_deploy_disabled` / `github_build_disabled`: "… belum diaktifkan di platform ini — tidak ada yang rusak di sisimu"; tidak ada yang dipicu dan tidak ada yang dicoba ulang), bukan owner (`github_owner_only`), deploy lain sedang berjalan (`github_deploy_busy`), batas deploy manual per jam (`github_rate_limited`, dengan lama tunggu dari `Retry-After`), GitHub belum terhubung (`github_not_connected`), repo tautan tidak terjangkau atau tautan nonaktif (`github_repo_unreachable`), tautan/deploy tidak ditemukan (`github_not_found`), deploy belum punya build (`github_no_build`), dan isian salah (`github_invalid_input`, kalimat panel apa adanya).
+
+Deploy yang gagal membawa `error_code`; easyrun menerjemahkannya:
+
+| `error_code` | Yang dicetak easyrun |
+|---|---|
+| `build_build_failed`, `build_failed` | build gagal: ada langkah di Dockerfile yang gagal — periksa log build (ditambah ringkasan galat dari platform bila ada) |
+| `build_fetch_failed`, `github_fetch_failed` | sumber/commit tidak bisa diambil dari GitHub — pastikan commit sudah di-push dan GitHub App EasyRun masih punya akses |
+| `build_timeout`, `build_timed_out`, `build_queue_timeout`, `timeout` | build melewati batas waktu / terlalu lama menunggu giliran / deploy melewati batas waktu |
+| `build_out_of_memory` | build kehabisan memori |
+| `build_quota_exceeded` | kuota menit build tenant untuk bulan ini sudah habis |
+| `build_start_failed`, `build_prepare_failed` | build tidak bisa dimulai / disiapkan di platform — coba lagi; bila berulang, hubungi dukungan |
+| `build_lost`, `build_job_lost`, `build_evicted`, `build_image_missing`, `build_verify_failed`, `build_source_token_missing` | gangguan di sisi platform — jalankan deploy lagi |
+| `image_upgrade_failed` | image berhasil dibangun, tetapi gagal dipasang ke aplikasi |
+| kode lain | "build gagal (kode …)" atau "deploy gagal (kode …)" |
+
+> **Catatan kecocokan panel.** Rute `/api/v1/github/*` panel saat ini hanya menerima sesi panel (browser) dan menolak token CLI dengan 401 "token CLI hanya berlaku untuk perintah easyrun (SSH box) …". Sampai panel membuka rute itu untuk token CLI, `deploy` dan `builds` berhenti dengan "panel ini belum menerima token CLI untuk deploy dan build … `easyrun login` ulang tidak membantu". Perintahnya sudah mengikuti kontrak rute itu, jadi tidak perlu rilis CLI baru saat panel membukanya.
 
 ## Yang disimpan, dan di mana
 
