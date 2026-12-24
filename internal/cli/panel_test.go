@@ -72,6 +72,8 @@ type fakePanel struct {
 	tun *fakeTunnels
 	// gh — rute deploy dari GitHub / build dari source (deploy_test.go).
 	gh *fakeGitHub
+	// dep — rute riwayat versi dan rollback (deployments_test.go).
+	dep *fakeDeployments
 	// authFail — penolakan middleware setelah token sah (mis. RejectBanned);
 	// true = sudah dijawab.
 	authFail func(http.ResponseWriter) bool
@@ -136,6 +138,7 @@ func newPanel(t *testing.T) *fakePanel {
 	mux.HandleFunc("GET /api/v1/console/ws", p.handleWS)
 	p.tunnelRoutes(mux)
 	p.githubRoutes(mux)
+	p.deploymentRoutes(mux)
 	p.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		p.mu.Lock()
 		key := r.Method + " " + r.URL.Path

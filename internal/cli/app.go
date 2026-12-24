@@ -157,6 +157,8 @@ func init() {
 		{"tunnels", "tunnels [rm <nama>]", "daftar tunnel publik, atau hapus satu", tunnelsMore, (*App).cmdTunnels},
 		{"deploy", "deploy [--app ID] [--commit SHA] [--follow]", "bangun & pasang aplikasi dari repo GitHub tautannya", deployMore, (*App).cmdDeploy},
 		{"builds", "builds [list|logs] [--app ID]", "riwayat deploy dan log build aplikasi", buildsMore, (*App).cmdBuilds},
+		{"deployments", "deployments <box> [--limit N]", "riwayat versi website/box", deploymentsMore, (*App).cmdDeployments},
+		{"rollback", "rollback <box> <id versi> [--wait]", "kembali ke versi yang pernah berjalan", rollbackMore, (*App).cmdRollback},
 	}
 }
 
@@ -186,6 +188,8 @@ Contoh:
   easyrun expose 5173 --name demo --rewrite-host
   easyrun deploy --app pv-toko --follow   bangun dari repo tautan, ikuti sampai terpasang
   easyrun builds logs -f --app pv-toko    log build deploy terbaru
+  easyrun deployments uji-box             versi yang pernah dipasang
+  easyrun rollback uji-box 0c9be812 --wait   kembali ke versi itu, tunggu sampai aktif
 
 Opsi global (sebelum nama perintah):
   --config-dir DIR   folder konfigurasi (menggantikan %s)
