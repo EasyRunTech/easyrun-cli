@@ -37,7 +37,8 @@ const (
 const deploymentsMore = `  --limit N   jumlah versi terbaru yang ditampilkan (1–100, bawaan 20)
   <box> boleh nama, hostname, atau id website (UUID). Kolom ID dipakai untuk
   ` + "`easyrun rollback <box> <id versi>`" + `; hanya versi berketerangan "bisa
-  dikembalikan" yang bisa dituju.
+  dikembalikan" yang bisa dituju. Kolom ALAMAT hanya muncul bila ada versi yang
+  punya alamat sendiri.
 `
 
 const rollbackMore = `  <id versi>  dari ` + "`easyrun deployments <box>`" + `: awalan minimal 8 karakter atau UUID penuh
@@ -146,7 +147,9 @@ func (a *App) cmdDeployments(ctx context.Context, args []string) int {
 	}
 	idText := shortID
 	seen := map[string]bool{}
+	withURL := false
 	for _, x := range hist.Items {
+		withURL = withURL || x.URL != ""
 		if s := shortID(x.ID); seen[s] {
 			idText = dash
 		} else {
@@ -154,9 +157,17 @@ func (a *App) cmdDeployments(ctx context.Context, args []string) int {
 		}
 	}
 	tw := tabwriter.NewWriter(a.Stdout, 0, 4, 2, ' ', 0)
-	fmt.Fprintln(tw, "ID\tSTATUS\tVERSI\tASAL\tDIBUAT\tKETERANGAN")
+	header := "ID\tSTATUS\tVERSI\tASAL\tDIBUAT\tKETERANGAN"
+	if withURL {
+		header += "\tALAMAT"
+	}
+	fmt.Fprintln(tw, header)
 	for _, x := range hist.Items {
-		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\n", idText(x.ID), deploymentStatusText(x), versionText(x), dash(x.Source), createdAt(x.CreatedAt), deploymentNote(x))
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s", idText(x.ID), deploymentStatusText(x), versionText(x), dash(x.Source), createdAt(x.CreatedAt), deploymentNote(x))
+		if withURL {
+			fmt.Fprintf(tw, "\t%s", deploymentURLText(x))
+		}
+		fmt.Fprintln(tw)
 	}
 	if tw.Flush() != nil {
 		return 1
@@ -225,6 +236,20 @@ func deploymentNote(d api.Deployment) string {
 		return "bisa dikembalikan"
 	}
 	return "-"
+}
+
+// deploymentURLText — alamat versi, beserta kapan alamat itu berhenti atau
+// bahwa versinya sudah tidak berjalan.
+func deploymentURLText(d api.Deployment) string {
+	u := dash(d.URL)
+	switch {
+	case d.URL == "":
+	case d.URLState == api.DeploymentURLStopped:
+		return u + " (tidak berjalan)"
+	case d.URLState == api.DeploymentURLRunning && d.URLUntil != "":
+		return u + " (paling lama sampai " + createdAt(d.URLUntil) + ")"
+	}
+	return u
 }
 
 // ---------- easyrun rollback ----------

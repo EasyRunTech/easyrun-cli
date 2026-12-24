@@ -25,6 +25,12 @@ const (
 	DeploymentFailed = "failed"
 )
 
+// Keadaan alamat satu versi (Deployment.URLState).
+const (
+	DeploymentURLRunning = "running"
+	DeploymentURLStopped = "stopped"
+)
+
 // CodeAlreadyCurrent — 409 rollback (`data.code`): isi versi itu sudah yang
 // berjalan.
 const CodeAlreadyCurrent = "already_current"
@@ -46,6 +52,11 @@ type Deployment struct {
 	Current        bool     `json:"current"`
 	CanRollback    bool     `json:"can_rollback"`
 	RevokedSecrets []string `json:"revoked_secrets"`
+	// URL — alamat versi ini sendiri; "" = tidak punya. URLUntil — versi yang
+	// sudah digantikan berhenti paling lambat pada waktu itu.
+	URL      string `json:"url"`
+	URLState string `json:"url_state"`
+	URLUntil string `json:"url_until"`
 }
 
 // DeploymentHistory — riwayat versi, terbaru dulu. Enabled=false: platform
