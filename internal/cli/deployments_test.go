@@ -193,6 +193,39 @@ func TestDeploymentsTabel(t *testing.T) {
 	}
 }
 
+// Kolom ALAMAT hanya ada bila panel mengirim alamat; tanpa itu tabelnya tetap
+// (TestDeploymentsTabel).
+func TestDeploymentsAlamat(t *testing.T) {
+	h, g := depHarness(t)
+	const until = "2026-12-20T08:10:00.5Z"
+	g.items = []map[string]any{
+		ver("00000001-a", "building"),
+		ver("00000002-a", "ready", "current", true, "url", "https://dua.uji.test", "url_state", "running"),
+		ver("00000003-a", "ready", "can_rollback", true, "url", "https://tiga.uji.test", "url_state", "running", "url_until", until),
+		ver("00000004-a", "ready", "url", "https://empat.uji.test\x1b\t", "url_state", "stopped"),
+		ver("00000005-a", "ready", "url", "https://lima.uji.test", "url_state", "keadaan-baru"),
+	}
+	h.expect(t, h.run("deployments", "uji-box"), 0, "ID", "")
+	lines := strings.Split(strings.TrimSuffix(h.stdout.String(), "\n"), "\n")
+	want := []string{
+		"KETERANGAN ALAMAT",
+		"- -",
+		"- https://dua.uji.test",
+		"bisa dikembalikan https://tiga.uji.test (paling lama sampai " + createdAt(until) + ")",
+		"- https://empat.uji.test (tidak berjalan)",
+		"- https://lima.uji.test",
+	}
+	if len(lines) != len(want) {
+		t.Fatalf("%d baris, mau %d:\n%s", len(lines), len(want), h.stdout)
+	}
+	for i := range want {
+		// Lebar kolom bukan yang diuji di sini.
+		if got := strings.Join(strings.Fields(lines[i]), " "); !strings.HasSuffix(got, " "+want[i]) {
+			t.Errorf("baris %d: %q, mau berakhir %q", i, got, want[i])
+		}
+	}
+}
+
 func TestDeploymentsIDBertabrakan(t *testing.T) {
 	h, g := depHarness(t)
 	g.items = []map[string]any{ver("0c9be812-1", "ready", "current", true), ver("0c9be812-2", "ready"), ver("51d0e7b4-3", "ready")}
