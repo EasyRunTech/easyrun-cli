@@ -82,6 +82,8 @@ Barisnya harus di atas karena ssh memakai nilai **pertama** yang ditemukannya un
 | `easyrun tunnels [rm <nama>]` | Tabel tunnel publik tenant token CLI ini, yaitu tenant yang aktif saat login disetujui, bukan semua tenant-mu (nama, URL, sementara, status, tersambung, dibuat, id), atau hapus satu (nama atau id). Kolom tersambung berisi `-` bila panel belum mengirim datanya. |
 | `easyrun deploy [--app ID] [--commit SHA] [--latest] [--follow]` | Bangun aplikasi dari repo GitHub tautannya lalu pasang. Lihat [Build dari source](#build-dari-source-easyrun-deploy-easyrun-builds). |
 | `easyrun builds [list] [--app ID]`, `easyrun builds logs [-f] [--deploy ID] [--app ID]` | Riwayat deploy aplikasi, dan log build ke stdout. Lihat [Build dari source](#build-dari-source-easyrun-deploy-easyrun-builds). |
+| `easyrun deployments <box> [--limit N]` | Riwayat versi satu website/box: id, status, versi, asal, waktu, keterangan. Lihat [Riwayat versi dan rollback](#riwayat-versi-dan-rollback-easyrun-deployments-easyrun-rollback). |
+| `easyrun rollback <box> <id versi> [--wait]` | Kembali ke versi yang pernah berjalan. Lihat [Riwayat versi dan rollback](#riwayat-versi-dan-rollback-easyrun-deployments-easyrun-rollback). |
 
 Butuh OpenSSH (`ssh`) di PATH: sudah ada di macOS dan kebanyakan Linux; Windows: fitur "OpenSSH Client".
 
@@ -228,6 +230,34 @@ Deploy yang gagal membawa `error_code`; easyrun menerjemahkannya:
 | kode lain | "build gagal (kode …)" atau "deploy gagal (kode …)" |
 
 > **Catatan kecocokan panel.** Rute `/api/v1/github/*` panel saat ini hanya menerima sesi panel (browser) dan menolak token CLI dengan 401 "token CLI hanya berlaku untuk perintah easyrun (SSH box) …". Sampai panel membuka rute itu untuk token CLI, `deploy` dan `builds` berhenti dengan "panel ini belum menerima token CLI untuk deploy dan build … `easyrun login` ulang tidak membantu". Perintahnya sudah mengikuti kontrak rute itu, jadi tidak perlu rilis CLI baru saat panel membukanya.
+
+## Riwayat versi dan rollback (`easyrun deployments`, `easyrun rollback`)
+
+```sh
+easyrun deployments contoh-box                 # 20 versi terbaru; --limit sampai 100
+easyrun rollback contoh-box 0c9be812           # minta kembali ke versi itu
+easyrun rollback contoh-box 0c9be812 --wait    # tunggu sampai aktif (cocok untuk CI)
+```
+
+```
+ID        STATUS            VERSI    ASAL    DIBUAT                KETERANGAN
+9f31c2aa  sedang disiapkan  a1b2c3d  push    2026-12-24 10:02 WIB  -
+51d0e7b4  berjalan          77aa01f  push    2026-12-23 09:11 WIB  -
+0c9be812  pernah berjalan   5e5e5e5  manual  2026-12-20 14:40 WIB  bisa dikembalikan
+```
+
+- **`<box>`.** Sama seperti perintah lain. Nama dan hostname dicari lewat daftar box, yang tidak tersedia selama SSH dimatikan di platform; id website (UUID) selalu bisa dipakai. Opsi boleh ditulis sebelum atau sesudah argumen.
+- **Status.** `berjalan` hanya untuk versi yang sedang melayani. `sedang disiapkan`: versi `berjalan` tetap melayani sampai versi ini siap. `gagal`: tidak pernah aktif, alasannya di kolom keterangan. `digantikan`: tidak sempat aktif karena ada perubahan yang lebih baru.
+- **Kolom.** VERSI = commit (7 karakter), lalu tag atau digest image, lalu versi chart. ID = 8 karakter pertama; bila ada yang sama di daftar itu, semua id dicetak penuh.
+- **Yang kembali.** Aplikasi, variabel lingkungan, dan perintah start versi itu. Paket, isi database, dan berkas tidak ikut kembali.
+- **`<id versi>` wajib.** UUID penuh atau awalan minimal 8 karakter yang cocok dengan tepat satu dari 100 versi terbaru; easyrun tidak memilih "versi sebelumnya" sendiri. Boleh-tidaknya diputuskan panel, dan kalimat penolakannya dicetak apa adanya (mis. secret versi itu sudah dicabut, atau perintah release sedang berjalan).
+- **Tanpa `--wait`**, kode keluar 0 berarti permintaan diterima. Versi itu bisa langsung aktif ("kembali ke versi …") atau masih disiapkan ("sedang disiapkan …").
+- **`--wait`** memeriksa riwayat tiap 3 detik: perubahan status ke stderr, hasil akhir ke stdout. Kode 0 bila versi itu aktif; 1 bila gagal (versi sebelumnya tetap berjalan), digantikan perubahan lain, atau belum siap setelah 45 menit. Gangguan sesaat (jaringan, 5xx) dicoba ulang sampai 5 kali berturut-turut. Ctrl-C hanya berhenti menunggu; rollback tetap berjalan di platform.
+- **Jawaban yang hilang.** Permintaan rollback dikirim tepat satu kali. Bila jawabannya tidak sampai atau 5xx, easyrun mencari hasilnya di riwayat (5 kali, jeda 3 detik). Bila tidak ditemukan: "hasil rollback tidak diketahui", kode 1; periksa dengan `easyrun deployments` sebelum mengulang.
+
+Kode keluar kedua perintah: 0 berhasil atau diterima (termasuk versi yang memang sudah berjalan), 1 gagal, ditolak, atau tidak diketahui, 2 salah pemakaian.
+
+Token CLI bisa mengembalikan versi atas nama setiap anggota tenant, sama dengan haknya di panel. Panel yang belum membuka kedua rute ini untuk token CLI dijawab dengan "panel ini belum menerima token CLI untuk riwayat versi dan rollback".
 
 ## Yang disimpan, dan di mana
 
