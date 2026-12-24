@@ -29,7 +29,7 @@ env:
   GOPRIVATE: github.com/EasyRunTech/*
   # Rilis lama yang ikut disajikan di /cli/<versi>/ (dibuat sebelum ada
   # server distribusi). Dipisah spasi.
-  LEGACY_VERSIONS: v0.3.0
+  LEGACY_VERSIONS: v0.3.0 v0.4.0
   HARBOR_REGISTRY: ${{ vars.HARBOR_REGISTRY || 'registry.easyrun.io' }}
   HARBOR_PROJECT: ${{ vars.HARBOR_PROJECT || 'easyrun-cli' }}
   IMAGE_NAME: easyrun-cli-dist
